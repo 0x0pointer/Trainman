@@ -27,7 +27,7 @@ trainman = "trainman.cli:main"
 include = ["trainman*"]
 
 [tool.setuptools.package-data]
-trainman = ["data/*.yaml"]
+trainman = ["data/*.yaml", "review/ui/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/unit"]

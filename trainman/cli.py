@@ -60,6 +60,24 @@ def cmd_verify(args) -> int:
     return 0 if result.status == "verified" else 1
 
 
+def cmd_review_link(args) -> int:
+    """A review link for a sealed run, for an operator on the host without the dashboard."""
+    from trainman.enforcer.watcher import RUN_ID_RE
+    from trainman.review.links import ReviewLinks
+    if not RUN_ID_RE.match(args.run_id):
+        print("bad run id", file=sys.stderr)
+        return 2
+    if not (_state(args) / "runs" / args.run_id / "report" / "report.json").exists():
+        print(f"run {args.run_id} is not sealed yet; there is nothing to review", file=sys.stderr)
+        return 1
+    token, expires = ReviewLinks(_state(args) / "secrets" / "review-links.json").mint(args.run_id, args.ttl)
+    base = os.environ.get("TRAINMAN_PUBLIC_URL", "http://127.0.0.1:8765").rstrip("/")
+    print(f"{base}/review/{args.run_id}#t={token}")
+    print(f"valid until {dt.datetime.fromtimestamp(expires, dt.timezone.utc).isoformat(timespec='seconds')}",
+          file=sys.stderr)
+    return 0
+
+
 def cmd_policy_check(args) -> int:
     from trainman.policy import PolicyError, load_policy, policy_hash
     from trainman.policy.compile import compile_plan
@@ -95,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--records", help="the record stream, to check the chain as well")
     v.add_argument("--manifest-sha256", help="the manifest hash Trainman holds, when available")
     v.add_argument("--json", action="store_true")
+    rl = sub.add_parser("review-link", help="print a review link for a sealed run")
+    rl.add_argument("run_id")
+    rl.add_argument("--ttl", type=int, default=8 * 3600, help="seconds the link stays valid (default 8 hours)")
     pc = sub.add_parser("policy", help="check a policy file")
     pc.add_argument("action", choices=["check"])
     pc.add_argument("file")
@@ -115,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         serve()
         return 0
     return {"passphrase": cmd_passphrase, "token": cmd_token, "pubkey": cmd_pubkey, "verify": cmd_verify,
-            "policy": cmd_policy_check}[args.cmd](args)
+            "policy": cmd_policy_check, "review-link": cmd_review_link}[args.cmd](args)
 
 
 if __name__ == "__main__":

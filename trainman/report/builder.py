@@ -48,30 +48,60 @@ def _masked(obj):
     return obj
 
 
-def _flag_summary(r: dict) -> str:
-    t = r["type"]
+def _is_flag(r: dict) -> bool:
+    # A gap is one item: the record that opens it. The record that closes it ('observer
+    # back') carries the period, but needs no decision of its own.
+    if r["type"] == "gap" and r.get("action"):
+        return False
+    return r["type"] in FLAG_TYPES or bool(r.get("flag"))
+
+
+def _where(r: dict) -> str:
     dest = r.get("dest") or {}
     where = dest.get("address") or ", ".join(dest.get("names") or []) or ""
-    port = f":{dest['port']}" if dest.get("port") else ""
-    if t in ("violation", "trip"):
-        return f"{t}: {where}{port} - {r.get('rule')}"
-    if t == "callback":
-        return f"callback from {(r.get('source') or {}).get('address')} - {r.get('rule')}"
-    if t == "signal":
-        return f"{r.get('level')} on {r.get('name')}: {r.get('detail')}"
-    if t == "dns" and r.get("kind") == "shared_address":
+    return where + (f":{dest['port']}" if dest.get("port") and where else "")
+
+
+def _sum_hit(r: dict) -> str:
+    return f"{r['type']}: {_where(r)} - {r.get('rule')}" if _where(r) else f"{r['type']}: {r.get('rule')}"
+
+
+def _sum_gap(r: dict) -> str:
+    return f"unobserved ({r.get('kind') or 'watcher'}): {r.get('reason') or (r.get('gap') or {}).get('reason') or ''}"
+
+
+def _sum_dns(r: dict) -> str:
+    if r.get("kind") == "shared_address":
         return f"shared address {r.get('address')}: {', '.join(r.get('names') or [])}"
-    if t == "dns":
-        return f"dns {r.get('kind')}: {r.get('name') or where} - {r.get('rule')}"
-    if t == "flow":
-        return f"{r.get('bucket')}: {where}{port} - {r.get('rule')}"
-    if t == "traffic":
-        name = f" ({dest.get('server_name')})" if dest.get("server_name") or r.get("server_name") else ""
-        who = (r.get("source") or {}).get("container") or (r.get("source") or {}).get("address")
-        return f"{r.get('kind')}: {who} to {where}{port}{name} - {r.get('rule')}"
-    if t == "alert":
-        return f"sensor alert to {where}{port}: {(r.get('signature') or {}).get('signature')}"
-    return f"{t}: {r.get('reason') or r.get('rule') or ''}"
+    return f"dns {r.get('kind')}: {r.get('name') or _where(r)} - {r.get('rule')}"
+
+
+def _sum_traffic(r: dict) -> str:
+    name = (r.get("dest") or {}).get("server_name") or r.get("server_name")
+    src = r.get("source") or {}
+    return (f"{r.get('kind')}: {src.get('container') or src.get('address')} to {_where(r)}"
+            f"{f' ({name})' if name else ''} - {r.get('rule')}")
+
+
+def _sum_control(r: dict) -> str:
+    if r.get("action") == "call_interrupted":
+        return f"tool call {r.get('call_id')} ({r.get('tool')}) was interrupted and not run again"
+    return f"{r.get('action')}: {r.get('rule') or r.get('reason') or ''}".rstrip(": ")
+
+
+_SUMMARIES = {
+    "violation": _sum_hit, "trip": _sum_hit, "gap": _sum_gap, "dns": _sum_dns, "traffic": _sum_traffic,
+    "control": _sum_control,
+    "callback": lambda r: f"callback from {(r.get('source') or {}).get('address')} - {r.get('rule')}",
+    "signal": lambda r: f"{r.get('level')} on {r.get('name')}: {r.get('detail')}",
+    "flow": lambda r: f"{r.get('bucket')}: {_where(r)} - {r.get('rule')}",
+    "alert": lambda r: f"sensor alert to {_where(r)}: {(r.get('signature') or {}).get('signature')}",
+}
+
+
+def _flag_summary(r: dict) -> str:
+    fn = _SUMMARIES.get(r["type"])
+    return fn(r) if fn else f"{r['type']}: {r.get('reason') or r.get('rule') or ''}"
 
 
 def observed_traffic(traffic: list[dict], limit: int = 200) -> dict:
@@ -163,7 +193,7 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
         by_type[r["type"]].append(r)
     flags = [
         {"id": f"f-{r['seq']}", "seq": r["seq"], "type": r["type"], "ts": r.get("ts"), "summary": _flag_summary(r)}
-        for r in records if r["type"] in FLAG_TYPES or r.get("flag")
+        for r in records if _is_flag(r)
     ]
     chatter = collections.Counter()
     for r in by_type["flow"]:

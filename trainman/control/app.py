@@ -11,16 +11,30 @@ import contextlib
 import os
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
 from trainman import __version__
+from trainman.enforcer.watcher import RUN_ID_RE
 from trainman.report import keys
+from trainman.review.links import DEFAULT_TTL
 from trainman.sensor.link import SensorLink
 
 from .netd_client import NetdClient
+from .reviewing import ReviewError
 from .service import Service, ServiceError
+
+UI = Path(__file__).resolve().parent.parent / "review" / "ui"
+UI_ASSETS = {"review.js": "text/javascript", "review.css": "text/css"}
+# The review page shows target-side content. It runs only its own script, talks only to
+# this daemon, and cannot be framed.
+REVIEW_HEADERS = {
+    "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
+                               "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY",
+    "Cache-Control": "no-store",
+}
 
 REPORT_FILES = {"report.html": "text/html", "report.json": "application/json",
                 "manifest.json": "application/json", "signoff.json": "application/json"}
@@ -81,6 +95,15 @@ class Signoff(BaseModel):
     reviewer: str
     verdict: str
     comment: str = ""
+    decisions: list[dict] = []
+
+
+class ReviewLinkBody(BaseModel):
+    ttl: int = DEFAULT_TTL
+
+
+class Draft(BaseModel):
+    reviewer: str = ""
     decisions: list[dict] = []
 
 
@@ -185,7 +208,70 @@ def create_app(service: Service, *, run_background: bool = True, netd_events=Non
     async def signoff(run_id: str, body: Signoff):
         return service.signoff(run_id, body.passphrase, body.reviewer, body.verdict, body.comment, body.decisions)
 
+    _review_routes(app, service, token)
     return app
+
+
+def _review_routes(app: FastAPI, service: Service, token) -> None:
+    """The review page (FR-21) and its data, behind a review link or the service token."""
+
+    @app.exception_handler(ReviewError)
+    async def _review_error(_req: Request, exc: ReviewError):
+        return JSONResponse({"error": exc.message}, status_code=exc.status, headers={"Cache-Control": "no-store"})
+
+    def review_auth(run_id: str, authorization: str | None = Header(default=None)) -> None:
+        if authorization and authorization.startswith("Bearer ") and service.auth.check_token(authorization[7:]):
+            return
+        if authorization and authorization.startswith("Review ") and service.review_links.check(authorization[7:], run_id):
+            return
+        raise HTTPException(401, "this review link is missing or has expired")
+
+    @app.post("/v1/runs/{run_id}/review-link", dependencies=[Depends(token)])
+    async def review_link(run_id: str, body: ReviewLinkBody | None = None):
+        link = service.review_link(run_id, (body or ReviewLinkBody()).ttl)
+        base = os.environ.get("TRAINMAN_PUBLIC_URL", "http://127.0.0.1:8765").rstrip("/")
+        return {**link, "url": base + link["path"]}
+
+    @app.get("/review/{run_id}", response_class=HTMLResponse)
+    async def review_page(run_id: str):
+        if not RUN_ID_RE.match(run_id):
+            raise HTTPException(404, "no such run")
+        return HTMLResponse((UI / "index.html").read_text(), headers=REVIEW_HEADERS)
+
+    @app.get("/review-assets/{name}")
+    async def review_asset(name: str):
+        if name not in UI_ASSETS:
+            raise HTTPException(404, "no such file")
+        return Response((UI / name).read_bytes(), media_type=UI_ASSETS[name], headers=REVIEW_HEADERS)
+
+    @app.get("/v1/review/{run_id}/data", dependencies=[Depends(review_auth)])
+    async def review_data(run_id: str):
+        return JSONResponse(service.review_data(run_id), headers={"Cache-Control": "no-store"})
+
+    @app.get("/v1/review/{run_id}/records", dependencies=[Depends(review_auth)])
+    async def review_records(run_id: str, seq: str | None = None, type: str | None = None,  # noqa: A002
+                             kind: str | None = None, address: str | None = None,
+                             offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+        try:
+            seqs = [int(s) for s in seq.split(",")][:2000] if seq else None
+        except ValueError:
+            raise HTTPException(400, "seq is a comma-separated list of numbers") from None
+        return JSONResponse(service.review_records(run_id, seqs=seqs, rtype=type, kind=kind, address=address,
+                                                   offset=offset, limit=limit), headers={"Cache-Control": "no-store"})
+
+    @app.put("/v1/review/{run_id}/draft", dependencies=[Depends(review_auth)])
+    async def review_draft(run_id: str, body: Draft):
+        return service.save_draft(run_id, body.reviewer, body.decisions)
+
+    @app.post("/v1/review/{run_id}/signoff", dependencies=[Depends(review_auth)])
+    async def review_signoff(run_id: str, body: Signoff):
+        return service.signoff(run_id, body.passphrase, body.reviewer, body.verdict, body.comment, body.decisions)
+
+    @app.get("/v1/review/{run_id}/bundle", dependencies=[Depends(review_auth)])
+    async def review_bundle(run_id: str, records: bool = False):
+        path = service.bundle(run_id, with_records=records)
+        name = f"trainman-{run_id}-bundle{'-with-records' if records else ''}.zip"
+        return FileResponse(path, media_type="application/zip", filename=name, headers={"Cache-Control": "no-store"})
 
 
 async def _ticker(service: Service) -> None:

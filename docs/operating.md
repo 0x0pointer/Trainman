@@ -71,6 +71,31 @@ the run's packets, drops and loss so far. `GET /health` reports `sensor: up|down
 - **Without a sensor.** Remove `TRAINMAN_SENSOR_STATE` from the control service. Runs then
   open without waiting, and the report states `sensor: absent` and no capture loss.
 
+## The review
+
+Once a run is sealed, its review is a page served by the control daemon at
+`/review/<run_id>`, on the same loopback address. The dashboard's Traffic tab links to it.
+
+- **Opening it.** A browser cannot hold the service token, so agent-smith asks for a review
+  link: `POST /v1/runs/{run_id}/review-link` `{ttl}` returns `{url, expires}`. The link is
+  good for that run only and for a limited time (8 hours by default). It can read the review
+  and save draft decisions; signing off still needs the passphrase. On the host without the
+  dashboard: `docker compose exec control trainman review-link <run_id>`.
+- **The workflow.** The page opens on the coverage statement (trips, unobserved periods,
+  capture loss). A run with no trips, no gaps and no unexplained flows shows the short path.
+  Then come the summary, the findings ledger, and the flagged items. Each item drills down
+  to its record, the tool call that explains it (or the note that none does), and the
+  records around it. The reviewer accepts with a note or escalates; decisions are saved
+  as a draft as they are made.
+- **The sign-off** needs a decision on every item, the reviewer's name and the passphrase.
+  An escalated item rules out 'no out-of-policy traffic observed'. A sign-off is final; a
+  second one is refused.
+- **Export.** The page downloads the evidence bundle as a zip: report, manifest, sign-off,
+  the install's public key and, on request, the records. `trainman verify` checks it.
+
+To work on the page without Docker, `.venv/bin/python tests/review_demo.py` serves a sealed
+demo run with every kind of flag and prints a review link.
+
 ## Verifying a bundle
 
 ```sh

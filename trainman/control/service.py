@@ -32,6 +32,7 @@ from trainman.trips.engine import Signal, SoftSignals, registrable_domain
 
 from .auth import Auth, AuthError
 from .netd_client import Netd, NetdError
+from .reviewing import ReviewMixin
 from .sensing import SensorMixin
 
 RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
@@ -127,7 +128,7 @@ class Run:
         return self.recorder.append(rec)
 
 
-class Service(SensorMixin):
+class Service(SensorMixin, ReviewMixin):
     def __init__(self, state_dir: Path, netd: Netd, *, image_digest: str = "unknown", clock=utcnow,
                  auth: Auth | None = None, sensor=None):
         self.sensor = sensor                        # a SensorLink, or None: no passive sensor installed
@@ -519,6 +520,8 @@ class Service(SensorMixin):
         run = self._run(run_id)
         if not run.sealed:
             raise ServiceError(409, "sign-off needs a sealed run")
+        if (run.dir / "report" / "signoff.json").exists():
+            raise ServiceError(409, "the run is already signed off; a sign-off is final")
         self._passphrase(passphrase)
         report = json.loads((run.dir / "report" / "report.json").read_text())
         flag_ids = {str(f["id"]) for f in report.get("flags", [])}
@@ -625,20 +628,26 @@ class Service(SensorMixin):
                 pass
             if m["status"] != "active":
                 continue
-            inside = run.policy.window.contains(now)
             try:
-                if m["breaker"] == "open" and not inside:
-                    await self._breaker(run, closed=True, reason="engagement window ended")
-                elif m["breaker"] == "closed" and inside and self.watcher_healthy() and self.sensor_ready(run)[0]:
-                    reason = "the passive sensor is capturing" if m.pop("waiting_for_sensor", None) else \
-                        "engagement window started"
-                    await self._breaker(run, closed=False, reason=reason)
-                if m.get("plan_expires") and parse_iso(m["plan_expires"]) <= now:
-                    await self._apply(run)
-                    run.record({"type": "control", "action": "plan_reapplied", "reason": "a phase ended"})
-                    run.save()
+                await self._window_tick(run, now)
             except ServiceError:
                 continue
+
+    async def _window_tick(self, run: Run, now: dt.datetime) -> None:
+        """An active run: open or close its breaker with the window, and re-apply the
+        address plan when a phase ends."""
+        m = run.meta
+        inside = run.policy.window.contains(now)
+        if m["breaker"] == "open" and not inside:
+            await self._breaker(run, closed=True, reason="engagement window ended")
+        elif m["breaker"] == "closed" and inside and self.watcher_healthy() and self.sensor_ready(run)[0]:
+            reason = "the passive sensor is capturing" if m.pop("waiting_for_sensor", None) else \
+                "engagement window started"
+            await self._breaker(run, closed=False, reason=reason)
+        if m.get("plan_expires") and parse_iso(m["plan_expires"]) <= now:
+            await self._apply(run)
+            run.record({"type": "control", "action": "plan_reapplied", "reason": "a phase ended"})
+            run.save()
 
     async def _report(self, ev: dict) -> None:
         run = self.runs.get(ev.get("run_id", ""))
