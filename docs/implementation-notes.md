@@ -11,7 +11,7 @@ design document itself; fold in what you agree with.
 | O0 proof | **Run on Docker Desktop 29.5.3, Linux arm64 VM (kernel 6.12): 15 of 16 checks pass.** The one fail is a real finding, below. Linux amd64 and arm64 with native Docker are still to run. Results: `tests/spike/RESULTS.md` |
 | O1 watch and stop | Built and unit-tested: watcher (nftables renderer and privileged daemon), NFLOG reader, DNS forwarder, recorder, control daemon, breaker, passphrase approval, pending runs, first-hit trips with the operator's three decisions, sealed and signed report |
 | O2 cover `http()` | agent-smith's side (HTTP worker, loopback guard, `burp_proxy` removal). Not in this repository |
-| O3 evidence | Partly built: soft signals and thresholds (wired for DNS and recorded flows), chatter list, interrupted-call marking, reconciliation of recorded flows, the full report structure, sign-off, offline `trainman verify`. **Not built:** the passive sensor (Suricata) and therefore capture-loss measurement and flow-level records of in-policy traffic, and the drill-down review UI (`report.html` serves as the review view for now) |
+| O3 evidence | Partly built: soft signals and thresholds (wired for DNS and recorded flows), chatter list, interrupted-call marking, reconciliation of recorded flows, learned addresses with shared-address flags, the full report structure, sign-off, offline `trainman verify`. **Not built:** the passive sensor (Suricata) and therefore capture-loss measurement and flow-level records of in-policy traffic, and the drill-down review UI (`report.html` serves as the review view for now) |
 | O4 default in agent-smith | agent-smith's side; the contract is in [operating.md](operating.md) |
 | Track B (Enforce) | Not built. `profile: enforce` is refused with HTTP 422 |
 
@@ -70,14 +70,25 @@ decision 'Resolver': the packaged dnsmasq (2.91) writes answers into nftables se
    `staging.acme.example`. It errs towards allowing, never towards a false trip. The
    control daemon re-judges every report with exact semantics and flags any disagreement
    (`rejudged`).
-3. **Learned addresses live for the run.** dnsmasq writes answers into the sets without
-   their TTL. An address learned for a scope name stays allowed until the run ends, which
-   matters on shared CDN addresses. The design's answer is the server-name check from the
-   passive sensor (O3).
-4. **Strict sources default to on.** The policy field `observe.strict_sources` (true by
-   default, per FR-45) makes any unregistered source on the run network a hard violation.
-   agent-smith must register each container before starting it (work item B4). Without
-   B4, every run trips on its first flow.
+3. **Learned addresses live for the run, and shared ones are flagged.** dnsmasq writes
+   answers into the sets without their TTL. An address learned for a scope name stays
+   allowed until the run ends. A timer would cause false trips, because scanners resolve
+   once and connect for hours. The control daemon attributes each answer to the name that
+   was asked, as dnsmasq does when it learns, even when the address arrives behind a
+   CNAME. An address is flagged `shared_address`, once, when it was learned and also
+   answered for a name under another registrable domain or for a name the policy does
+   not allow (an excluded host, for instance). Every host on such an address is
+   reachable. The report lists every learned address with the names that taught it, the
+   names that also resolved to it and the CNAME targets. The server-name check of the
+   passive sensor (O3) closes the gap; until then the flag makes it visible for review.
+4. **Strict sources default to on, and an approved run waits for its first container.**
+   The policy field `observe.strict_sources` (true by default, per FR-45) makes any
+   unregistered source on the run network a hard violation. After approval, a run that has
+   never registered a container has the status `waiting_for_sources`, with the breaker
+   closed. The first registration loads the source into the kernel and then opens the
+   breaker, if the window allows. An agent-smith without work item B4 therefore gets a run
+   that waits instead of one that trips on its first flow. A policy may set
+   `strict_sources: false`; that setting is part of the signed policy and the report.
 5. **DNS sent straight to the host's resolvers is recorded, not tripped.** A packet from
    the run network to one of the host's resolvers on port 53 is recorded and flagged as
    'DNS bypass' instead of tripping as check 10. O0-5 showed that on Docker Desktop
@@ -107,41 +118,18 @@ decision 'Resolver': the packaged dnsmasq (2.91) writes answers into nftables se
   there is no run network to watch, so agent-smith must create one there too, as the
   design says.
 
-## Questions for the design owner
+## Decisions by the design owner (2026-11-28)
 
-Each question has a recommendation. None is decided until the design owner agrees.
-
-1. Should hard trips stay in the watcher (refinement 1), or does the design's split
-   matter to you, for instance for auditability of who decided?
-
-   **Recommendation: keep them in the watcher.** A hard violation needs no judgement,
-   only speed. In the watcher, the stop takes milliseconds and holds when the control
-   daemon is slow, stopped or compromised. The control daemon parses DNS logs, which are
-   target-side content, so it is the weaker of the two. Auditability is already kept:
+1. **Hard trips stay in the watcher** (refinement 1). A hard violation needs no
+   judgement, only speed. In the watcher, the stop takes milliseconds and holds when the
+   control daemon is slow, stopped or compromised. The control daemon parses DNS logs,
+   which are target-side content, so it is the weaker of the two. Auditability is kept:
    every trip record carries `tripped_by` (`watcher` or `control`), and every decision
    afterwards is the operator's, with their name and the time.
-
-2. Is a run-long lifetime for learned addresses acceptable until the passive sensor
-   lands (refinement 3), or should they expire on a fixed timeout?
-
-   **Recommendation: keep the run-long lifetime, and do not add a timer.** A timer would
-   cause false trips: scanners resolve a name once and keep connecting for hours, so an
-   expired address would trip a run that is doing exactly what was approved. It also
-   would not close the real gap, which is a shared address: when a scope name sits on a
-   CDN address, another host on that address can be reached until the address leaves the
-   set, timer or not. Two things close that gap instead. First, the report lists each
-   learned address with the names that taught it and flags any address taught by more
-   than one name (small; not built yet). Second, the passive sensor's server-name check
-   (O3) catches a connection whose name is not in scope.
-
-3. Should `strict_sources` default to on (refinement 4) before agent-smith implements
-   B4, or should Trainman refuse to approve a policy until the first container is
-   registered?
-
-   **Recommendation: keep it on, and hold the breaker closed after approval until the
-   first container is registered.** Refusing the approval would force a new order on the
-   contract (register before approve), while [operating.md](operating.md) has approval
-   first. Holding the breaker fits the current order. An agent-smith without B4 then
-   gets a run that waits with the status `waiting_for_sources`, instead of one that trips
-   on its first flow. A policy may still set `strict_sources: false`. That weaker
-   setting is part of the signed policy and shows in the report. Not built yet.
+2. **Learned addresses live for the run, with no timer** (refinement 3). A timer would
+   trip runs that do exactly what was approved, and it would not close the real gap,
+   which is a shared address. The report's learned-address table and the
+   `shared_address` flag make that gap visible; the passive sensor (O3) closes it.
+3. **Strict sources stay on, and an approved run waits for its first container**
+   (refinement 4). Refusing the approval instead would have forced agent-smith to
+   register containers before approval, against the order in [operating.md](operating.md).

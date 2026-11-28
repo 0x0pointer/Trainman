@@ -26,10 +26,10 @@ These steps put PR #305 work items B4, B5 and B6 into concrete calls. All routes
 |---|---|---|
 | 1. Run starts | Create the run network with a bridge name derived from the run id (at most 15 characters) and IPv6 enabled (B5) | `POST /v1/runs/{run_id}/attach` `{bridge, subnets, target, start_path, client, model}` |
 | 2. Policy | Build the proposal from the wizard's fields and show the returned policy and hash on the approval screen | `POST /v1/runs/{run_id}/policy` `{policy}` returns `{policy_hash, policy, deny_lists_missing}` |
-| 3. Approval | The operator types the passphrase | `POST /v1/runs/{run_id}/approve` (passphrase) `{policy_hash, approver}` |
-| 4. Each container | **Before** starting it: register it, then start it on the run network with `--dns <bridge gateway IP>` (B4). Unregistered sources trip the breaker (`strict_sources`, FR-45) | `POST /v1/runs/{run_id}/sources` `{containers: [{ip, role, name, tool, call_id}], removed: [ip]}` |
+| 3. Approval | The operator types the passphrase. With `strict_sources` on (the default), the run then has `status: waiting_for_sources` and its breaker stays closed until step 4 registers the first container | `POST /v1/runs/{run_id}/approve` (passphrase) `{policy_hash, approver}` |
+| 4. Each container | **Before** starting it: register it, then start it on the run network with `--dns <bridge gateway IP>` (B4 and B5). The first registration opens the breaker of a waiting run. Unregistered sources trip the breaker (`strict_sources`, FR-45) | `POST /v1/runs/{run_id}/sources` `{containers: [{ip, role, name, tool, call_id}], removed: [ip]}` |
 | 5. Tool calls | Send tool-call start and end, and findings-ledger entries | `POST /v1/runs/{run_id}/statements` `{events: [{kind, call_id, tool, at, ...}]}` |
-| 6. Watching | Poll status every second. On `status: held`, pause the run's worker (B6) and show `open_trip` in the Runs UI | `GET /v1/runs/{run_id}/status` |
+| 6. Watching | Poll status every second. On `status: held`, pause the run's worker (B6) and show `open_trip` in the Runs UI. A run that stays in `waiting_for_sources` means its containers are not being registered | `GET /v1/runs/{run_id}/status` |
 | 7. Decision | Approve and resume (after proposing the widened policy), resume once, or stop as an incident | `POST /resume` (passphrase) `{decision, approver, policy_hash?}` or `POST /stop` (passphrase) |
 | 8. Re-run | Run again every call listed in `interrupted_calls`: those calls saw a cut network | from `status` |
 | 9. Scan end | At the terminal transition, and before Clear All | `POST /v1/runs/{run_id}/seal` `{reason}` |
@@ -40,6 +40,11 @@ These steps put PR #305 work items B4, B5 and B6 into concrete calls. All routes
 **Heartbeat.** `GET /health` returns `watcher: up|down`. If the watcher is down during a
 run, agent-smith holds the run (open decision: heartbeat first, dead-man rule later). The
 report shows the gap as an unobserved period.
+
+**Statuses.** `pending` (attached, waiting for approval), `waiting_for_sources`
+(approved, no container registered yet), `active`, `held` (tripped or paused; waiting for
+the operator's decision), `sealed` and `incident`. The breaker is open only while the run
+is `active` and inside its window.
 
 **Roles.** `role` is one of `worker`, `browser`, `scanner`, `kali`, `metasploit`,
 `mobsf`, `zap` or `other`. Only `worker` and `browser` may reach approved dependencies.

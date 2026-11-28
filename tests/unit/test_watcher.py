@@ -10,7 +10,7 @@ from trainman.enforcer.watcher import (
     RunSpec, SpecError, render_base, render_breaker, render_remove, render_run, run_objects,
 )
 from trainman.policy.compile import compile_plan
-from trainman.resolver.dnsmasq import host_upstreams, parse_log_line, render_config
+from trainman.resolver.dnsmasq import host_upstreams, learning_group, parse_log_line, render_config
 
 from .conftest import T_PHASE, T_RUN
 
@@ -228,6 +228,17 @@ def test_dnsmasq_config_learns_policy_names(policy):
     assert "nftset=/app.acme.example/4#inet#trainman#r7_s_l4,6#inet#trainman#r7_s_l6" in cfg
     assert "nftset=/payments.acme.example/4#inet#trainman#r7_x_l4" in cfg
     assert "local=" not in cfg and "address=" not in cfg     # it never answers on its own
+
+
+def test_learning_group_mirrors_the_forwarders_longest_match(policy):
+    groups = spec_for(policy).groups
+    assert learning_group(groups, "app.acme.example").cls == "scope"
+    assert learning_group(groups, "x.app.acme.example").cls == "scope"          # a name below a listed one
+    assert learning_group(groups, "web.staging.acme.example").cls == "scope"
+    assert learning_group(groups, "payments.acme.example").cls == "exclude"
+    assert learning_group(groups, "PAYMENTS.acme.example.").cls == "exclude"
+    assert learning_group(groups, "acme.example") is None
+    assert learning_group(groups, "evilapp.acme.example") is None               # label boundary, not a suffix
 
 
 def test_dnsmasq_rejects_bad_upstream(policy):

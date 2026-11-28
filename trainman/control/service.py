@@ -25,9 +25,9 @@ from trainman.recorder.chain import Recorder, read_records
 from trainman.report import keys
 from trainman.report.builder import build_report
 from trainman.report.manifest import build_manifest, manifest_sha256
-from trainman.resolver.dnsmasq import parse_log_line
+from trainman.resolver.dnsmasq import learning_group, parse_log_line
 from trainman.review.signoff import SignoffError, build_signoff
-from trainman.trips.engine import Signal, SoftSignals
+from trainman.trips.engine import Signal, SoftSignals, registrable_domain
 
 from .auth import Auth, AuthError
 from .netd_client import Netd, NetdError
@@ -37,6 +37,10 @@ IFNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
 START_PATHS = ("wizard", "client")
 HEARTBEAT_GAP = dt.timedelta(seconds=3)
 RUN_DIR_MODE = 0o2770      # group-writable, new files inherit the group
+WAITING_FOR_SOURCES = "waiting_for_sources"
+WATCHED_STATUSES = ("active", "held", WAITING_FOR_SOURCES)    # approved and not sealed
+SHARED_RULE = ("a learned address also answered for another domain or for a name outside the policy; "
+               "every host on that address is reachable until the run ends")
 KERNEL_CHECK_RULE = {
     "2": "check 2: unknown source", "4": "check 4: exclusion", "5": "check 5: deny list",
     "7": "check 7: dependency reached from a scanner", "10": "check 10: on no list",
@@ -70,10 +74,38 @@ class Run:
         self.dir = directory
         self.meta = meta
         self.policy: Policy | None = load_policy(meta["policy"]) if meta.get("policy") else None
-        self.names: dict[str, set[str]] = {}
+        self.names: dict[str, set[str]] = {}        # address -> the names asked for it
+        self.learned: dict[str, set[str]] = {}      # address -> the groups the forwarder learned it into
+        self.shared: set[str] = set()               # addresses already flagged as shared
+        self.questions: dict[int, str] = {}         # forwarder serial -> the name asked
+        self.learning: tuple | None = None          # the plan groups whose names the forwarder learns
         self.signals = SoftSignals(self.policy.observe.thresholds if self.policy else {})
         self.recorder = Recorder(directory / "records.jsonl", engagement=meta.get("engagement") or meta["run_id"],
                                  session=meta["run_id"], profile="observe")
+        if not self.sealed:
+            self._reload_dns()
+
+    def _reload_dns(self) -> None:
+        """Rebuild what the DNS records taught, so a restart keeps judging with names."""
+        for r in read_records(self.recorder.path):
+            if r.get("type") != "dns":
+                continue
+            if r.get("kind") == "shared_address":
+                self.shared.add(r["address"])
+            elif r.get("kind") == "answer":
+                try:
+                    addr = str(ipaddress.ip_address(r.get("answer") or ""))
+                except ValueError:
+                    continue
+                self.names.setdefault(addr, set()).add(r.get("question") or r["name"])
+                if r.get("learned_into"):
+                    self.learned.setdefault(addr, set()).add(r["learned_into"])
+
+    def remember_question(self, serial: int, name: str) -> None:
+        self.questions[serial] = name
+        if len(self.questions) > 4096:              # answers follow their query within a second
+            for old in list(self.questions)[:1024]:
+                del self.questions[old]
 
     @property
     def id(self) -> str:
@@ -171,6 +203,7 @@ class Service:
             deny, missing = self.deny_networks(run.policy)
             plan = compile_plan(run.policy, self.clock(), deny)
             spec["groups"] = plan.to_dict()["groups"]
+            run.learning = plan.groups
             m["plan_expires"] = iso(plan.expires) if plan.expires else None
             m["deny_missing"] = missing
         return spec
@@ -258,7 +291,7 @@ class Service:
         run = self._run(run_id, open_only=True)
         self._passphrase(passphrase)
         await self._activate(run, policy_hash_, approver)
-        if run.meta["status"] == "pending":
+        if run.meta["status"] in ("pending", WAITING_FOR_SOURCES):
             run.meta["status"] = "active"
             run.save()
             await self._open_if_in_window(run, "policy approved")
@@ -281,10 +314,20 @@ class Service:
         run.save()
 
     async def _open_if_in_window(self, run: Run, reason: str) -> None:
-        if run.policy and run.policy.window.contains(self.clock()):
+        if self._needs_sources(run):
+            # With strict sources, a run that has never registered a container would trip
+            # on its first flow. It waits, breaker closed, until agent-smith registers one.
+            run.meta["status"] = WAITING_FOR_SOURCES
+            run.record({"type": "control", "action": WAITING_FOR_SOURCES, "breaker": "closed"})
+            run.save()
+        elif run.policy and run.policy.window.contains(self.clock()):
             await self._breaker(run, closed=False, reason=reason)
         else:
             run.record({"type": "control", "action": "waiting_for_window", "breaker": "closed"})
+
+    @staticmethod
+    def _needs_sources(run: Run) -> bool:
+        return bool(run.policy and run.policy.observe.strict_sources and not run.meta["sources"])
 
     async def register_sources(self, run_id: str, containers: list[dict], removed: list[str] = ()) -> dict:
         run = self._run(run_id, open_only=True)
@@ -306,7 +349,11 @@ class Service:
                 run.meta["sources"][ip]["until"] = now
                 run.record({"type": "statement", "kind": "container_stopped", "ip": ip})
         run.save()
-        await self._apply(run)
+        await self._apply(run)              # the source is in the kernel's set before anything opens
+        if run.meta["status"] == WAITING_FOR_SOURCES and run.meta["sources"]:
+            run.meta["status"] = "active"
+            run.save()
+            await self._open_if_in_window(run, "first container registered")
         return {"sources": len([s for s in run.meta["sources"].values() if not s["until"]])}
 
     def statements(self, run_id: str, events: list[dict]) -> dict:
@@ -463,6 +510,7 @@ class Service:
             "policy_hash": m["policy_hash"], "pending_hash": m["pending_hash"],
             "trips": m["trips"], "open_trip": open_trip, "interrupted_calls": m["interrupted"],
             "gaps": m["gaps"], "blocked_packets": m["blocked"], "seal": m["seal"], "signoff": m.get("signoff"),
+            "sources": len([s for s in m["sources"].values() if not s.get("until")]),
             "observer": {"last_seen": iso(self.netd_seen) if self.netd_seen else None,
                          "healthy": self.watcher_healthy()},
             "deny_lists_missing": m.get("deny_missing", []),
@@ -493,7 +541,7 @@ class Service:
         if overruns > self.netd_overruns:
             lost = overruns - self.netd_overruns
             for run in self.runs.values():
-                if not run.sealed and run.meta["status"] in ("active", "held"):
+                if not run.sealed and run.meta["status"] in WATCHED_STATUSES:
                     run.record({"type": "gap", "reason": f"the kernel dropped {lost} report batches (receive buffer full)",
                                 "flag": True})
         self.netd_overruns = overruns
@@ -516,7 +564,7 @@ class Service:
             if run.sealed or not run.policy:
                 continue
             m = run.meta
-            if m["status"] in ("active", "held") and not self.watcher_healthy() and (
+            if m["status"] in WATCHED_STATUSES and not self.watcher_healthy() and (
                     not m["gaps"] or m["gaps"][-1]["to"] is not None):
                 m["gaps"].append({"from": iso(self.netd_seen or now), "to": None, "reason": "observer heartbeat lost"})
                 run.record({"type": "gap", "reason": "observer heartbeat lost; the run is unobserved", "flag": True})
@@ -665,6 +713,7 @@ class Service:
         complete = data[: data.rfind(b"\n") + 1]
         run.meta["dns_pos"] = pos + len(complete)
         now = self.clock()
+        ctx = self._context(run) if run.policy else None
         n = 0
         for raw in complete.decode("utf-8", "replace").splitlines():
             event = parse_log_line(raw, now)
@@ -672,20 +721,60 @@ class Service:
                 continue
             n += 1
             if event.kind == "answer":
-                if event.address:
-                    run.names.setdefault(event.address, set()).add(event.name)
-                run.record({"type": "dns", "kind": "answer", "ts": iso(event.ts), "client": event.client,
-                            "name": event.name, "answer": event.answer})
+                self._dns_answer(run, event, ctx)
                 continue
+            run.remember_question(event.serial, event.name)
             rec = {"type": "dns", "kind": "query", "ts": iso(event.ts), "client": event.client,
                    "name": event.name, "qtype": event.qtype}
             if run.policy:
-                v = evaluate(run.policy, Flow(event.ts, "dns", names=frozenset({event.name})), self._context(run))
+                v = evaluate(run.policy, Flow(event.ts, "dns", names=frozenset({event.name})), ctx)
                 rec.update(verdict=v.decision, bucket=v.bucket, rule=v.rule, flag=v.decision != "allow")
                 self._soft(run, run.signals.dns_query(event.ts, event.name, v.decision == "allow"))
             run.record(rec)
         run.save()
         return n
+
+    def _learning(self, run: Run) -> tuple:
+        if run.learning is None and run.policy:
+            deny, _ = self.deny_networks(run.policy)
+            run.learning = compile_plan(run.policy, self.clock(), deny).groups
+        return run.learning or ()
+
+    def _dns_answer(self, run: Run, event, ctx) -> None:
+        """One answer line. The address is attributed to the name that was asked, which is
+        the name the forwarder learns it for, even when it arrived behind a CNAME."""
+        question = run.questions.get(event.serial, event.name)
+        rec = {"type": "dns", "kind": "answer", "ts": iso(event.ts), "client": event.client,
+               "name": event.name, "answer": event.answer}
+        if question != event.name:
+            rec["question"] = question
+        addr = event.address
+        group = learning_group(self._learning(run), question) if addr and run.policy else None
+        if group is not None:
+            rec["learned_into"] = group.cls
+        run.record(rec)
+        if not addr:
+            return
+        run.names.setdefault(addr, set()).add(question)
+        if group is not None:
+            run.learned.setdefault(addr, set()).add(group.cls)
+        if addr in run.learned and addr not in run.shared and self._is_shared(run, run.names[addr], event.ts, ctx):
+            run.shared.add(addr)
+            run.record({"type": "dns", "kind": "shared_address", "ts": iso(event.ts), "address": addr,
+                        "names": sorted(run.names[addr]), "learned_into": sorted(run.learned[addr]),
+                        "flag": True, "rule": SHARED_RULE})
+
+    @staticmethod
+    def _is_shared(run: Run, names: set[str], ts: dt.datetime, ctx) -> bool:
+        """An allowed address that also serves another organisation, or a name the policy
+        does not allow, lets the run reach hosts nobody approved. The kernel sees only the
+        address, so it cannot tell them apart; the passive sensor's server-name check can."""
+        if len(names) < 2:
+            return False
+        if len({registrable_domain(n) for n in names}) > 1:
+            return True
+        return any(evaluate(run.policy, Flow(ts, "dns", names=frozenset({n})), ctx).decision != "allow"
+                   for n in names)
 
     def _soft(self, run: Run, signals: list[Signal]) -> None:
         for s in signals:

@@ -9,10 +9,16 @@ from __future__ import annotations
 
 import collections
 import html
+import ipaddress
 import re
 from urllib.parse import urlsplit, urlunsplit
 
 REPORT_SCHEMA = "trainman.report/1"
+LEARNED_LIMIT = 1000
+LEARNED_NOTE = ("addresses the DNS forwarder wrote into the run's allow sets. Each stays allowed until the run "
+                "ends. A listed name teaches the forwarder its own addresses and those of every name below it. "
+                "A shared address lets the run reach any other host on it; the kernel sees only addresses, so "
+                "the passive sensor's server-name check (O3) is what closes that gap")
 NOT_CONTAINED = (
     "the client's connection to its model",
     "techniques on the exception lane (host network)",
@@ -53,11 +59,52 @@ def _flag_summary(r: dict) -> str:
         return f"callback from {(r.get('source') or {}).get('address')} - {r.get('rule')}"
     if t == "signal":
         return f"{r.get('level')} on {r.get('name')}: {r.get('detail')}"
+    if t == "dns" and r.get("kind") == "shared_address":
+        return f"shared address {r.get('address')}: {', '.join(r.get('names') or [])}"
     if t == "dns":
         return f"dns {r.get('kind')}: {r.get('name') or where} - {r.get('rule')}"
     if t == "flow":
         return f"{r.get('bucket')}: {where}{port} - {r.get('rule')}"
     return f"{t}: {r.get('reason') or r.get('rule') or ''}"
+
+
+def _ip_key(address: str):
+    ip = ipaddress.ip_address(address)
+    return ip.version, int(ip)
+
+
+def learned_addresses(dns_records: list[dict]) -> dict:
+    """Every learned address with the names that taught it, built from the answer records.
+    An address is listed when at least one answer for it was learned into an allow set."""
+    shared = {r.get("address") for r in dns_records if r.get("kind") == "shared_address"}
+    table: dict[str, dict] = {}
+    for r in dns_records:
+        if r.get("kind") != "answer":
+            continue
+        try:
+            addr = str(ipaddress.ip_address(r.get("answer") or ""))
+        except ValueError:
+            continue
+        question = r.get("question") or r["name"]
+        e = table.setdefault(addr, {"learned_for": set(), "other": set(), "via": set(), "into": set(),
+                                    "first": r.get("ts"), "last": r.get("ts"), "answers": 0})
+        e["answers"] += 1
+        e["last"] = r.get("ts")
+        if r.get("learned_into"):
+            e["learned_for"].add(question)
+            e["into"].add(r["learned_into"])
+        else:
+            e["other"].add(question)
+        if r.get("question"):
+            e["via"].add(r["name"])
+    rows = [{"address": a, "learned_for": sorted(e["learned_for"]),
+             "also_answered_for": sorted(e["other"] - e["learned_for"]), "via": sorted(e["via"]),
+             "learned_into": sorted(e["into"]), "first_seen": e["first"], "last_seen": e["last"],
+             "answers": e["answers"], "shared": a in shared}
+            for a, e in table.items() if e["learned_for"]]
+    rows.sort(key=lambda x: (not x["shared"], _ip_key(x["address"])))
+    return {"total": len(rows), "shared": sum(1 for x in rows if x["shared"]),
+            "truncated": len(rows) > LEARNED_LIMIT, "addresses": rows[:LEARNED_LIMIT], "note": LEARNED_NOTE}
 
 
 def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason: str, sealed_at: str,
@@ -114,6 +161,7 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
             "dns_queries": len(queries), "dns_out_of_policy_names": out_of_policy_names[:500],
             "chatter_by_host": dict(chatter.most_common()),
         },
+        "learned_addresses": learned_addresses(by_type["dns"]),
         "violations": [_masked(r) for r in by_type["violation"]],
         "trips": [
             {**_masked(r), "decision": next((t.get("decision") for t in meta.get("trips", []) if t["seq"] == r["seq"]), None),
@@ -174,6 +222,24 @@ def _dest(d: dict | None) -> str:
     return f"<code>{_e(d.get('address'))}{_e(port)}</code>" + (f"<br><span class='muted'>{_e(names)}</span>" if names else "")
 
 
+def _learned_html(la: dict | None) -> list[str]:
+    if la is None:
+        return []
+    names = lambda xs: _e(", ".join(xs)) or "<span class='muted'>none</span>"  # noqa: E731
+    rows = [[f"<code>{_e(a['address'])}</code>", names(a["learned_for"]),
+             names(a["also_answered_for"]) + (f"<br><span class='muted'>via {_e(', '.join(a['via']))}</span>"
+                                             if a["via"] else ""),
+             _e(", ".join(a["learned_into"])), _e(a["first_seen"]),
+             "<span class='warn'>shared</span>" if a["shared"] else ""] for a in la["addresses"]]
+    shown = (f"<p class='muted'>Showing the first {len(la['addresses'])} of {la['total']}.</p>"
+             if la["truncated"] else "")
+    lead = f"{la['total']} learned address(es), {la['shared']} shared."
+    return ["<h2>Learned addresses</h2>", f"<p>{_e(lead)}</p>",
+            _table(["Address", "Learned for", "Also answered for", "Set", "First seen", ""], rows,
+                   "No address was learned."),
+            shown, f"<p class='muted'>{_e(LEARNED_NOTE)}.</p>"]
+
+
 def render_html(r: dict) -> str:
     h, cov, ts = r["header"], r["coverage"], r["traffic_summary"]
     trips, violations = r["trips"], r["violations"]
@@ -228,6 +294,7 @@ def render_html(r: dict) -> str:
              ("Packets blocked while the breaker was closed", _e(ts["blocked_packets_while_closed"]))]),
         _table(["Known tool chatter", "Flows"], [[_e(k), _e(v)] for k, v in ts["chatter_by_host"].items()],
                "No known tool chatter."),
+        *_learned_html(r.get("learned_addresses")),
         "<h2>Flags</h2>",
         _table(["Id", "Time", "What"], [[f"<code>{_e(f['id'])}</code>", _e(f["ts"]), _e(f["summary"])] for f in r["flags"]],
                "Nothing needs judgement."),

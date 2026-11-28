@@ -56,6 +56,22 @@ def render_config(spec: RunSpec, log_path: str, pid_path: str, upstreams: list[s
     return "\n".join(lines) + "\n"
 
 
+def learning_group(groups, name: str):
+    """The group whose sets the forwarder writes the answers for ``name`` into, or None.
+
+    This mirrors dnsmasq: the longest listed domain that is ``name`` or a parent of it
+    wins, and on a tie (one domain listed twice) the later line wins. dnsmasq matches the
+    name that was asked, so an address that arrives behind a CNAME is learned for the
+    name in the question, not for the CNAME target."""
+    name = name.lower().rstrip(".")
+    best, best_len = None, -1
+    for g in groups:
+        for d in g.domains:
+            if (name == d or name.endswith("." + d)) and len(d) >= best_len:
+                best, best_len = g, len(d)
+    return best
+
+
 def host_upstreams(resolv_conf: str) -> list[str]:
     out = []
     for line in resolv_conf.splitlines():
