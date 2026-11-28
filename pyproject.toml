@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trainman"
+version = "0.1.0"
+description = "Traffic observer and egress gateway for agent-smith scans"
+readme = "README.md"
+license = "AGPL-3.0-only"
+requires-python = ">=3.12"
+dependencies = [
+  "pyyaml>=6",
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+  "argon2-cffi>=23.1",
+  "cryptography>=42",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8", "httpx>=0.27"]
+
+[project.scripts]
+trainman = "trainman.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["trainman*"]
+
+[tool.setuptools.package-data]
+trainman = ["data/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/0x0pointer/trainman/schemas/manifest.schema.json",
+  "title": "Trainman sealed-scan manifest",
+  "description": "Signed with the install's Ed25519 key over the canonical JSON of every field except 'signature'. The manifest hash is sha256 of the manifest.json file bytes; signoff.json names it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "run_id", "engagement", "profile", "policy_hash", "chain_head", "record_count",
+               "seal_reason", "sealed_at", "image_digest", "files", "key_id", "signature"],
+  "properties": {
+    "schema": {"const": "trainman.manifest/1"},
+    "run_id": {"type": "string"},
+    "engagement": {"type": "string"},
+    "profile": {"enum": ["observe", "enforce"]},
+    "policy_hash": {"type": ["string", "null"], "pattern": "^sha256:[0-9a-f]{64}$"},
+    "chain_head": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "record_count": {"type": "integer", "minimum": 0},
+    "seal_reason": {"type": "string"},
+    "sealed_at": {"type": "string", "format": "date-time"},
+    "image_digest": {"type": "string"},
+    "files": {"type": "object", "additionalProperties": {"type": "object", "required": ["sha256", "size"],
+      "properties": {"sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}, "size": {"type": "integer"},
+                     "location": {"const": "record volume"}}}},
+    "key_id": {"type": "string", "pattern": "^ed25519:[0-9a-f]{16}$"},
+    "signature": {"type": "string", "contentEncoding": "base64"}
+  }
+}

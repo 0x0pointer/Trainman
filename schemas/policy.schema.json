@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/0x0pointer/trainman/schemas/policy.schema.json",
+  "title": "Trainman engagement policy, version 3",
+  "description": "One file per engagement, proposed by agent-smith and approved by a person with the operator passphrase. The loader (trainman.policy.loader) is authoritative; this schema documents the shape.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "engagement", "window", "scope"],
+  "$defs": {
+    "host": {"type": "string", "description": "A DNS name, '*.domain' (names below the domain), an address or a CIDR"},
+    "ports": {"oneOf": [
+      {"type": "integer", "minimum": 1, "maximum": 65535},
+      {"type": "string", "pattern": "^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$"},
+      {"type": "array", "items": {"oneOf": [{"type": "integer", "minimum": 1, "maximum": 65535},
+                                             {"type": "string", "pattern": "^[0-9]+(-[0-9]+)?$"}]}}
+    ]},
+    "endpoint": {"oneOf": [
+      {"$ref": "#/$defs/host"},
+      {"type": "object", "additionalProperties": false, "required": ["host"], "properties": {
+        "host": {"$ref": "#/$defs/host"}, "ports": {"$ref": "#/$defs/ports"},
+        "name": {"type": "string"}, "third_party": {"type": "boolean"}}}
+    ]},
+    "datetime": {"type": "string", "format": "date-time", "description": "ISO 8601 with a time zone"},
+    "level": {"type": "object", "additionalProperties": false, "properties": {
+      "flag": {"type": ["number", "null"], "minimum": 0}, "pause": {"type": ["number", "null"], "minimum": 0}}}
+  },
+  "properties": {
+    "version": {"enum": [2, 3]},
+    "engagement": {"type": "string", "minLength": 1},
+    "profile": {"enum": ["observe", "enforce"], "default": "observe"},
+    "mode": {"enum": ["enforce", "monitor"], "default": "enforce", "description": "Enforce profile only"},
+    "window": {"type": "object", "additionalProperties": false, "required": ["start", "end"], "properties": {
+      "start": {"$ref": "#/$defs/datetime"}, "end": {"$ref": "#/$defs/datetime"}}},
+    "scope": {"type": "object", "additionalProperties": false, "properties": {
+      "hosts": {"type": "array", "items": {"$ref": "#/$defs/host"}},
+      "cidrs": {"type": "array", "items": {"type": "string"}},
+      "ports": {"type": "object", "additionalProperties": false, "properties": {
+        "tcp": {"$ref": "#/$defs/ports"}, "udp": {"$ref": "#/$defs/ports"}}},
+      "pivot": {"type": "array", "items": {"type": "string"}},
+      "acknowledge_deny": {"type": "array", "items": {"$ref": "#/$defs/host"}}}},
+    "exclude": {"type": "object", "additionalProperties": false, "properties": {
+      "hosts": {"type": "array", "items": {"$ref": "#/$defs/host"}},
+      "cidrs": {"type": "array", "items": {"type": "string"}},
+      "urls": {"type": "array", "items": {"type": "string"}}}},
+    "dependencies": {"type": "array", "items": {"$ref": "#/$defs/endpoint"}},
+    "infrastructure": {"type": "array", "items": {"$ref": "#/$defs/endpoint"}},
+    "oob": {"type": "object", "additionalProperties": false, "properties": {
+      "mode": {"enum": ["interactsh", "http"]},
+      "server_url": {"type": ["string", "null"]},
+      "suffixes": {"type": "array", "items": {"type": "string"}},
+      "third_party": {"type": "boolean"}}},
+    "fetch": {"type": "object", "additionalProperties": false, "properties": {
+      "sources": {"type": "array", "items": {"type": "string"}}}},
+    "phases": {"type": "object", "additionalProperties": {"type": "object", "additionalProperties": false,
+      "required": ["until"], "properties": {
+        "until": {"$ref": "#/$defs/datetime"}, "pack": {"type": ["string", "null"]},
+        "hosts": {"type": "array", "items": {"type": "string"}}}}},
+    "listeners": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+    "exception_lane": {"type": "object", "additionalProperties": false, "properties": {
+      "enabled": {"type": "boolean"}, "techniques": {"type": "array", "items": {"type": "string"}}}},
+    "observe": {"type": "object", "additionalProperties": false, "properties": {
+      "on_violation": {"enum": ["pause", "flag"]},
+      "chatter": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
+      "strict_sources": {"type": "boolean", "default": true,
+        "description": "Every source on the run network must be a container agent-smith registered"},
+      "thresholds": {"type": "object", "additionalProperties": false, "properties": {
+        "upload_mb_per_destination": {"$ref": "#/$defs/level"},
+        "unexplained_flows_per_min": {"$ref": "#/$defs/level"},
+        "dns_out_of_policy_names": {"$ref": "#/$defs/level"},
+        "dns_names_per_domain_per_min": {"$ref": "#/$defs/level"},
+        "capture_loss_percent": {"$ref": "#/$defs/level"}}}}},
+    "defaults": {"type": "object", "additionalProperties": false, "properties": {
+      "inspect": {"type": "array", "items": {"type": "string"}},
+      "rate_limit": {"type": ["number", "null"]},
+      "deny_countries": {"type": "array", "items": {"type": "string"}},
+      "deny_feeds": {"type": "array", "items": {"type": "string"}},
+      "auto_pause": {"type": ["integer", "null"]}}}
+  }
+}

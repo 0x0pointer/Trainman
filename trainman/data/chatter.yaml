@@ -1,0 +1,18 @@
+# Known tool chatter: background connections the tools agent-smith runs make on their own,
+# such as update checks and template downloads. Flows to these hosts are recorded and
+# summarised per host in the report, but never trip the breaker (FR-46).
+#
+# Each entry names the tool that causes it, so a reviewer can tell why a host is here.
+# Keep this list short and specific: a host on it is a host the observer will not stop.
+lists:
+  default:
+    - {host: api.projectdiscovery.io, tool: nuclei}          # version and template checks
+    - {host: cloud.projectdiscovery.io, tool: nuclei}
+    - {host: github.com, tool: nuclei}                       # template releases
+    - {host: api.github.com, tool: nuclei}
+    - {host: objects.githubusercontent.com, tool: nuclei}
+    - {host: raw.githubusercontent.com, tool: nuclei}
+    - {host: cfu.zaproxy.org, tool: zap}                     # check for updates
+    - {host: news.zaproxy.org, tool: zap}
+    - {host: wpscan.com, tool: wpscan}                       # vulnerability database
+    - {host: data.wpscan.org, tool: wpscan}

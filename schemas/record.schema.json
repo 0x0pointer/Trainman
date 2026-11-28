@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/0x0pointer/trainman/schemas/record.schema.json",
+  "title": "Trainman record (one line of records.jsonl)",
+  "description": "Every record carries the envelope below. The recorder adds seq, prev and hash; hash = sha256(prev + '\\n' + canonical JSON of the record without 'hash').",
+  "type": "object",
+  "required": ["ts", "engagement", "session", "profile", "type", "seq", "prev", "hash"],
+  "properties": {
+    "ts": {"type": "string", "format": "date-time"},
+    "engagement": {"type": "string"},
+    "session": {"type": "string", "description": "the agent-smith run id; ties every record to one scan"},
+    "profile": {"enum": ["observe", "enforce"]},
+    "type": {"enum": ["http", "flow", "dns", "refused", "callback", "fetch", "exception", "alert", "control",
+                      "violation", "trip", "gap", "signal", "statement"]},
+    "seq": {"type": "integer", "minimum": 0},
+    "prev": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "hash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "source": {"type": "object", "properties": {
+      "network": {"type": "string"}, "address": {"type": ["string", "null"]},
+      "container": {"type": ["string", "null"]}, "tool": {"type": ["string", "null"]},
+      "call_id": {"type": ["string", "array", "null"]}, "match": {"enum": ["exact", "window", null]}}},
+    "dest": {"type": "object", "properties": {
+      "address": {"type": ["string", "null"]}, "port": {"type": ["integer", "null"]},
+      "proto": {"type": ["string", "null"]}, "names": {"type": "array", "items": {"type": "string"}}}},
+    "verdict": {"enum": ["allow", "refuse", "would_refuse", "violation", "blocked"]},
+    "rule": {"type": "string"},
+    "flag": {"type": "boolean"},
+    "time_to_stop_ms": {"type": ["number", "null"]},
+    "bytes_before_stop": {"type": ["object", "null"], "properties": {
+      "sent": {"type": "integer"}, "received": {"type": "integer"}}}
+  }
+}

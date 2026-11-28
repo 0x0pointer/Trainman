@@ -1,0 +1,13 @@
+# Source packs a time-boxed phase can allow by name (policy: phases.<name>.pack).
+# 'default' is the passive OSINT set: certificate transparency, archives and passive DNS.
+packs:
+  default:
+    - crt.sh
+    - web.archive.org
+    - archive.org
+    - otx.alienvault.com
+    - api.hackertarget.com
+    - rapiddns.io
+    - urlscan.io
+    - dns.bufferover.run
+    - api.certspotter.com

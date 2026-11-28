@@ -1,0 +1,47 @@
+# Trainman, Observe profile: one observer per host, whatever the number of runs.
+#
+#   docker compose up -d --build
+#   docker compose exec -it control trainman passphrase set
+#   docker compose exec control trainman token       # the service token for agent-smith
+#
+# The control API listens on 127.0.0.1:8765 on the host only.
+name: trainman
+
+services:
+  netd:
+    image: ${TRAINMAN_IMAGE:-trainman:dev}
+    build: .
+    command: ["serve-netd"]
+    # The host's network namespace (on Docker Desktop: the VM's), where the run bridges live.
+    network_mode: host
+    cap_drop: [ALL]
+    # NET_ADMIN: nftables and NFLOG. NET_BIND_SERVICE: the DNS forwarders on :53.
+    # SETUID/SETGID: dnsmasq drops to an unprivileged user after binding; KILL lets netd
+    # restart it then. CHOWN: shares the socket and DNS logs with the control daemon's group.
+    cap_add: [NET_ADMIN, NET_BIND_SERVICE, SETUID, SETGID, CHOWN, KILL]
+    group_add: ["10001"]
+    read_only: true
+    tmpfs: [/tmp, /run]
+    volumes:
+      - state:/var/lib/trainman
+    restart: unless-stopped
+
+  control:
+    image: ${TRAINMAN_IMAGE:-trainman:dev}
+    command: ["serve-control"]
+    user: "10001:10001"
+    environment:
+      TRAINMAN_BIND: "0.0.0.0"
+      TRAINMAN_IMAGE_DIGEST: ${TRAINMAN_IMAGE_DIGEST:-unknown}
+    ports:
+      - "127.0.0.1:8765:8765"
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - state:/var/lib/trainman
+    depends_on: [netd]
+    restart: unless-stopped
+
+volumes:
+  state: {}

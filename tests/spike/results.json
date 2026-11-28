@@ -1,0 +1,110 @@
+{
+  "meta": {
+    "netd_log": "[trainman-netd] 0.1.0 up: 0 runs adopted, upstream resolvers ['192.168.65.7']",
+    "report_bundle": {
+      "reason": "completed",
+      "at": "2026-11-28T12:30:55.374Z",
+      "manifest_sha256": "78bb7dc78ae64c2c0b283f9c5f6be92595cf302caeb6d11757f301eb9cf879b0",
+      "chain_head": "9a8e2348f9366cb9205a280a510d04379b8898e8d556ca6463f9c4d83f622d4f",
+      "record_count": 77
+    },
+    "netd_log_tail": ""
+  },
+  "engine": "29.5.3 linux/arm64",
+  "kernel": "6.12.76-linuxkit Docker Desktop",
+  "results": [
+    {
+      "test": "O0-1 attach: table loads next to Docker's rules",
+      "ok": true,
+      "detail": "inet trainman loaded=True; Docker's chains seen via iptables-nft"
+    },
+    {
+      "test": "O0-1 attach: capture on the run bridge from the host namespace",
+      "ok": true,
+      "detail": "3 packets captured on tmr-o0a"
+    },
+    {
+      "test": "O0-2 nmap SYN 1-10000, IPv4",
+      "ok": true,
+      "detail": "run network 20 open, host network 20 open",
+      "run_open": 20,
+      "host_open": 20
+    },
+    {
+      "test": "O0-2 nmap UDP, IPv4",
+      "ok": true,
+      "detail": "run network 2 open, host network 2 open",
+      "run_open": 2,
+      "host_open": 2
+    },
+    {
+      "test": "O0-2 nmap version scan, IPv4",
+      "ok": true,
+      "detail": "run network 4 open, host network 4 open",
+      "run_open": 4,
+      "host_open": 4
+    },
+    {
+      "test": "O0-2 nmap SYN, IPv6",
+      "ok": true,
+      "detail": "run network 20 open, host network 20 open",
+      "run_open": 20,
+      "host_open": 20
+    },
+    {
+      "test": "O0-2 nmap OS detection, IPv4",
+      "ok": true,
+      "detail": "run: ['Running: Linux 4.X|5.X'] host: ['Running: Linux 4.X|5.X']"
+    },
+    {
+      "test": "O0-2 masscan from the run network finds what nmap finds from the host network",
+      "ok": true,
+      "detail": "masscan on run network 20 open, nmap ground truth 20 open"
+    },
+    {
+      "test": "O0-2 full-port sweep of a /24 (live hosts, all 65535 ports)",
+      "ok": true,
+      "detail": "run 20 open in 3s, host 20 open; conntrack drops during the sweep: 0",
+      "conntrack_drops": 0,
+      "sweep_seconds": 3
+    },
+    {
+      "test": "O0-3 detection under load",
+      "ok": true,
+      "detail": "sweep produced no trip before the violation: True; trip on 172.31.74.10 with time to stop 13.2 ms; bytes before stop {'sent': 296, 'received': 237}",
+      "time_to_stop_ms": 13.175010681152344
+    },
+    {
+      "test": "O0-3 time to stop over repeated trips",
+      "ok": true,
+      "detail": "10 trips: median 2.9 ms, worst 7.1 ms (target: median < 1 s, worst < 3 s)",
+      "median_ms": 2.9,
+      "worst_ms": 7.1
+    },
+    {
+      "test": "O0-4 breaker: nothing leaves while closed, DNS and callbacks included",
+      "ok": true,
+      "detail": "closed: {'out': 'TCP-FAIL DNS-FAIL', 'callback': 'CB-FAIL', 'other_run': 'TCP-OK'}; reopened: {'out': 'TCP-OK DNS-OK', 'callback': 'CB-OK', 'other_run': 'TCP-OK'}"
+    },
+    {
+      "test": "O0-4 breaker: the other run is unaffected",
+      "ok": true,
+      "detail": "run B while A was closed: TCP-OK"
+    },
+    {
+      "test": "O0-4 breaker: held without the control daemon",
+      "ok": true,
+      "detail": "control daemon was stopped while the breaker held"
+    },
+    {
+      "test": "O0-5 DNS: queries via --dns reach the forwarder with the asking container's address",
+      "ok": true,
+      "detail": "seen: True; log lines: 19; procs: 2\nlisteners: 01481FAC:0035 01471FAC:0035; first lines: ['Nov 28 12:29:35 dnsmasq[16]: started, version 2.91 cache disabled', 'Nov 28 12:29:35 dnsmasq[16]: compile time options: IPv6 GNU-getopt DBus no-UBus i18n IDN2 DHCP DHCPv6 no-Lua TFTP conntrack ipset nftset auth DNSSEC loop-detect inotify dumpfile', 'Nov 28 12:29:35 dnsmasq[16]: using nameserver 192.168.65.7#53']"
+    },
+    {
+      "test": "O0-5 DNS: queries via Docker's built-in resolver reach the forwarder attributed",
+      "ok": false,
+      "detail": "seen: False (invisible to the observer: no forwarder entry and no flow on the run bridge; every run container needs --dns <forwarder>, PR #305 item B5)"
+    }
+  ]
+}

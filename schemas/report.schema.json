@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/0x0pointer/trainman/schemas/report.schema.json",
+  "title": "Trainman scan report (report.json)",
+  "description": "Built at the seal from Trainman's own records (design: 'Scan report'). No bodies; URL query strings masked.",
+  "type": "object",
+  "required": ["schema", "header", "coverage", "policy", "traffic_summary", "violations", "trips", "flags",
+               "reconciliation", "findings_ledger", "integrity"],
+  "properties": {
+    "schema": {"const": "trainman.report/1"},
+    "header": {"type": "object", "required": ["run_id"]},
+    "coverage": {"type": "object", "required": ["profile", "periods", "unobserved_periods", "not_contained", "complete"],
+      "description": "The coverage statement: profile, breaker periods, unobserved periods, capture loss and what was not contained"},
+    "policy": {"type": "object", "required": ["policy_hash", "changes"]},
+    "traffic_summary": {"type": "object"},
+    "violations": {"type": "array"},
+    "trips": {"type": "array"},
+    "interrupted_calls": {"type": "array"},
+    "flags": {"type": "array", "items": {"type": "object", "required": ["id", "seq", "type", "summary"]}},
+    "reconciliation": {"type": "object"},
+    "findings_ledger": {"type": "array"},
+    "integrity": {"type": "object", "required": ["record_count", "chain_head", "seal_reason", "sealed_at"]}
+  }
+}

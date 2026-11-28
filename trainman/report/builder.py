@@ -1,0 +1,258 @@
+"""Build the sealed scan report (design: 'Scan report'), as JSON and as one HTML page.
+
+The report is built from Trainman's own records only. agent-smith's tool calls appear as
+agent-smith's statements, never as Trainman's evidence. Nothing here can carry a body:
+Observe records addresses, ports, names, sizes and timing. URLs, should a record ever
+hold one, have their query strings masked.
+"""
+from __future__ import annotations
+
+import collections
+import html
+import re
+from urllib.parse import urlsplit, urlunsplit
+
+REPORT_SCHEMA = "trainman.report/1"
+NOT_CONTAINED = (
+    "the client's connection to its model",
+    "techniques on the exception lane (host network)",
+    "traffic inside pivot tunnels",
+    "the first packets of a violation, before the breaker closed",
+)
+FLAG_TYPES = {"violation", "trip", "gap", "signal", "callback"}
+
+
+def mask_url(url: str) -> str:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "[unparseable url]"
+    query = "&".join(f"{kv.split('=', 1)[0]}=***" for kv in parts.query.split("&") if kv) if parts.query else ""
+    netloc = parts.hostname or ""
+    if parts.port:
+        netloc += f":{parts.port}"
+    return urlunsplit((parts.scheme, netloc, parts.path, query, ""))
+
+
+def _masked(obj):
+    if isinstance(obj, dict):
+        return {k: (mask_url(v) if k == "url" and isinstance(v, str) else _masked(v)) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_masked(v) for v in obj]
+    return obj
+
+
+def _flag_summary(r: dict) -> str:
+    t = r["type"]
+    dest = r.get("dest") or {}
+    where = dest.get("address") or ", ".join(dest.get("names") or []) or ""
+    port = f":{dest['port']}" if dest.get("port") else ""
+    if t in ("violation", "trip"):
+        return f"{t}: {where}{port} - {r.get('rule')}"
+    if t == "callback":
+        return f"callback from {(r.get('source') or {}).get('address')} - {r.get('rule')}"
+    if t == "signal":
+        return f"{r.get('level')} on {r.get('name')}: {r.get('detail')}"
+    if t == "dns":
+        return f"dns {r.get('kind')}: {r.get('name') or where} - {r.get('rule')}"
+    if t == "flow":
+        return f"{r.get('bucket')}: {where}{port} - {r.get('rule')}"
+    return f"{t}: {r.get('reason') or r.get('rule') or ''}"
+
+
+def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason: str, sealed_at: str,
+                 image_digest: str, chain_head: str, record_count: int) -> tuple[dict, str]:
+    by_type = collections.defaultdict(list)
+    for r in records:
+        by_type[r["type"]].append(r)
+    flags = [
+        {"id": f"f-{r['seq']}", "seq": r["seq"], "type": r["type"], "ts": r.get("ts"), "summary": _flag_summary(r)}
+        for r in records if r["type"] in FLAG_TYPES or r.get("flag")
+    ]
+    chatter = collections.Counter()
+    for r in by_type["flow"]:
+        if r.get("bucket") == "chatter":
+            chatter[", ".join(r["dest"].get("names") or []) or r["dest"].get("address")] += 1
+    queries = [r for r in by_type["dns"] if r.get("kind") == "query"]
+    out_of_policy_names = sorted({r["name"] for r in queries if r.get("verdict") not in (None, "allow")})
+    explained = [r for r in by_type["flow"] if (r.get("source") or {}).get("match")]
+    unexplained = [r for r in by_type["flow"] if not (r.get("source") or {}).get("match") and r.get("bucket") != "chatter"]
+    calls = meta.get("calls", {})
+    flow_counts = {k[2:]: v.get("packets", 0) for k, v in counters.items() if k.startswith("n_")}
+    gaps = meta.get("gaps", [])
+
+    report = {
+        "schema": REPORT_SCHEMA,
+        "header": {
+            "run_id": meta["run_id"], "engagement": meta.get("engagement"), "target": meta.get("target"),
+            "start": meta.get("created"), "end": sealed_at, "start_path": meta.get("start_path"),
+            "client": meta.get("client"), "model": meta.get("model"), "image_digest": image_digest,
+        },
+        "coverage": {
+            "profile": "observe",
+            "periods": meta.get("periods", []),
+            "networks_watched": [meta.get("bridge")],
+            "unobserved_periods": gaps,
+            "capture_loss": None,
+            "capture_loss_note": "not measured: the passive sensor is not part of this release (milestone O3); "
+                                 "violations are judged in the kernel per new flow and do not depend on capture",
+            "deny_lists_missing": meta.get("deny_missing", []),
+            "not_contained": list(NOT_CONTAINED),
+            "complete": not gaps and not by_type["gap"],
+        },
+        "policy": {
+            "policy_hash": meta.get("policy_hash"), "approved": meta.get("policy"),
+            "changes": meta.get("approvals", []),
+        },
+        "traffic_summary": {
+            "new_flows_by_bucket": flow_counts,
+            "counting_note": "counted in the kernel as connection-opening packets: a flow's first packet, "
+                             "plus any retransmission sent before the first reply",
+            "violation_bytes": {"sent": counters.get("vb_out", {}).get("bytes"),
+                                "received": counters.get("vb_in", {}).get("bytes")},
+            "blocked_packets_while_closed": counters.get("blk", {}).get("packets", meta.get("blocked", 0)),
+            "dns_queries": len(queries), "dns_out_of_policy_names": out_of_policy_names[:500],
+            "chatter_by_host": dict(chatter.most_common()),
+        },
+        "violations": [_masked(r) for r in by_type["violation"]],
+        "trips": [
+            {**_masked(r), "decision": next((t.get("decision") for t in meta.get("trips", []) if t["seq"] == r["seq"]), None),
+             "decided_by": next((t.get("decided_by") for t in meta.get("trips", []) if t["seq"] == r["seq"]), None)}
+            for r in by_type["trip"]
+        ],
+        "interrupted_calls": [{"call_id": c, **calls.get(c, {})} for c in meta.get("interrupted", [])],
+        "flags": flags,
+        "reconciliation": {
+            "tool_calls": len(calls), "recorded_flows_explained": len(explained),
+            "unexplained_flows": [_masked(r) for r in unexplained],
+            "note": "in-policy flows are counted in the kernel, not recorded one by one; "
+                    "flow-level reconciliation of every flow needs the passive sensor (O3)",
+        },
+        "findings_ledger": [r.get("detail") for r in by_type["statement"] if r.get("kind") == "ledger"],
+        "integrity": {"record_count": record_count, "chain_head": chain_head, "seal_reason": seal_reason,
+                      "sealed_at": sealed_at},
+    }
+    return report, render_html(report)
+
+
+# -- HTML ---------------------------------------------------------------------------------
+
+_CSS = """
+:root{--fg:#1a1d21;--muted:#5b6470;--line:#e2e5e9;--bg:#fff;--bad:#b42318;--warn:#9a6700;--ok:#1a7f37;--chip:#f3f4f6}
+@media(prefers-color-scheme:dark){:root{--fg:#e6e8eb;--muted:#9aa3ad;--line:#2c3238;--bg:#14171a;--bad:#ff7b72;--warn:#e3b341;--ok:#56d364;--chip:#1f2428}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:1080px;margin:0 auto;padding:32px 24px 64px}h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:36px 0 10px;padding-top:8px;border-top:1px solid var(--line)}
+.muted{color:var(--muted)}.chip{display:inline-block;padding:2px 9px;border-radius:999px;background:var(--chip);font-size:13px;margin-right:6px}
+.bad{color:var(--bad)}.warn{color:var(--warn)}.ok{color:var(--ok)}table{border-collapse:collapse;width:100%;font-size:14px;margin:6px 0}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600}
+code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}.kv td:first-child{width:220px;color:var(--muted)}
+.lead{font-size:16px;margin:14px 0 0}
+"""
+
+
+def _e(v) -> str:
+    return html.escape("" if v is None else str(v))
+
+
+def _kv(rows: list[tuple[str, object]]) -> str:
+    return "<table class='kv'>" + "".join(f"<tr><td>{_e(k)}</td><td>{v}</td></tr>" for k, v in rows) + "</table>"
+
+
+def _table(head: list[str], rows: list[list[str]], empty: str) -> str:
+    if not rows:
+        return f"<p class='muted'>{_e(empty)}</p>"
+    th = "".join(f"<th>{_e(h)}</th>" for h in head)
+    body = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows)
+    return f"<table><thead><tr>{th}</tr></thead><tbody>{body}</tbody></table>"
+
+
+def _dest(d: dict | None) -> str:
+    if not d:
+        return ""
+    names = ", ".join(d.get("names") or [])
+    port = f":{d['port']}" if d.get("port") else ""
+    return f"<code>{_e(d.get('address'))}{_e(port)}</code>" + (f"<br><span class='muted'>{_e(names)}</span>" if names else "")
+
+
+def render_html(r: dict) -> str:
+    h, cov, ts = r["header"], r["coverage"], r["traffic_summary"]
+    trips, violations = r["trips"], r["violations"]
+    if trips:
+        verdict = f"<span class='bad'>The breaker tripped {len(trips)} time(s).</span>"
+    elif violations:
+        verdict = f"<span class='warn'>{len(violations)} violation(s) were flagged without a trip.</span>"
+    else:
+        verdict = "<span class='ok'>No out-of-policy flow was seen.</span>"
+    completeness = ("<span class='ok'>The observer saw the whole run.</span>" if cov["complete"]
+                    else "<span class='warn'>Parts of the run were not observed; see coverage.</span>")
+    parts = [
+        f"<h1>Trainman scan report</h1><p class='muted'>{_e(h['engagement'])} &middot; run <code>{_e(h['run_id'])}</code></p>",
+        f"<p class='lead'>{verdict} {completeness}</p>",
+        "<h2>Header</h2>",
+        _kv([("Target", _e(h["target"])), ("Start / end", f"{_e(h['start'])} &rarr; {_e(h['end'])}"),
+             ("Start path", _e(h["start_path"])), ("Client / model", f"{_e(h['client'])} / {_e(h['model'])}"),
+             ("Observer image", f"<code>{_e(h['image_digest'])}</code>")]),
+        "<h2>Coverage statement</h2>",
+        f"<p><span class='chip'>profile: {_e(cov['profile'])}</span><span class='chip'>networks: {_e(', '.join(cov['networks_watched']))}</span></p>",
+        _table(["Breaker", "From", "To", "Why"],
+               [[_e(p["state"]), _e(p["from"]), _e(p["to"]), _e(p.get("reason"))] for p in cov["periods"]], "No periods."),
+        _table(["Unobserved from", "To", "Why"],
+               [[_e(g["from"]), _e(g["to"]), _e(g["reason"])] for g in cov["unobserved_periods"]],
+               "No unobserved period."),
+        f"<p class='muted'>Capture loss: {_e(cov['capture_loss_note'])}</p>",
+        ("<p class='warn'>Deny lists named by the policy but not installed: "
+         f"{_e(', '.join(cov['deny_lists_missing']))}</p>" if cov["deny_lists_missing"] else ""),
+        "<p>Not contained by this profile: " + "; ".join(_e(x) for x in cov["not_contained"]) + ".</p>",
+        "<h2>Violations and trips</h2>",
+        _table(["Time", "Source", "Destination", "Rule", "Time to stop", "Bytes before stop", "Decision"],
+               [[_e(t.get("ts")), _e((t.get("source") or {}).get("container") or (t.get("source") or {}).get("address")),
+                 _dest(t.get("dest")), _e(t.get("rule")),
+                 _e(f"{t['time_to_stop_ms']:.0f} ms" if isinstance(t.get("time_to_stop_ms"), (int, float)) else "n/a"),
+                 _e(f"sent {t['bytes_before_stop']['sent']}, received {t['bytes_before_stop']['received']}"
+                    if t.get("bytes_before_stop") else "n/a"),
+                 _e(t.get("decision") or "undecided")] for t in trips], "No trips."),
+        _table(["Time", "Source", "Destination", "Rule", "Action"],
+               [[_e(v.get("ts")), _e((v.get("source") or {}).get("container") or (v.get("source") or {}).get("address")),
+                 _dest(v.get("dest")), _e(v.get("rule")), _e(v.get("action"))] for v in violations], "No violations."),
+        "<h2>Interrupted tool calls</h2>",
+        _table(["Call", "Tool", "Start", "End"],
+               [[f"<code>{_e(c['call_id'])}</code>", _e(c.get("tool")), _e(c.get("start")), _e(c.get("end"))]
+                for c in r["interrupted_calls"]], "No tool call overlapped a closed breaker."),
+        "<h2>Traffic summary</h2>",
+        _table(["Bucket", "Connection-opening packets"],
+               [[_e(k), _e(v)] for k, v in sorted(ts["new_flows_by_bucket"].items())],
+               "No counters were read at the seal."),
+        f"<p class='muted'>{_e(ts['counting_note'])}.</p>",
+        _kv([("DNS queries", _e(ts["dns_queries"])),
+             ("Names outside the policy", _e(", ".join(ts["dns_out_of_policy_names"][:50]) or "none")),
+             ("Packets blocked while the breaker was closed", _e(ts["blocked_packets_while_closed"]))]),
+        _table(["Known tool chatter", "Flows"], [[_e(k), _e(v)] for k, v in ts["chatter_by_host"].items()],
+               "No known tool chatter."),
+        "<h2>Flags</h2>",
+        _table(["Id", "Time", "What"], [[f"<code>{_e(f['id'])}</code>", _e(f["ts"]), _e(f["summary"])] for f in r["flags"]],
+               "Nothing needs judgement."),
+        "<h2>Reconciliation</h2>",
+        _kv([("Tool calls stated by agent-smith", _e(r["reconciliation"]["tool_calls"])),
+             ("Recorded flows matched to a tool call", _e(r["reconciliation"]["recorded_flows_explained"])),
+             ("Recorded flows no tool call explains", _e(len(r["reconciliation"]["unexplained_flows"])))]),
+        f"<p class='muted'>{_e(r['reconciliation']['note'])}</p>",
+        "<h2>Findings ledger</h2>",
+        _table(["Entry"], [[f"<code>{_e(x)}</code>"] for x in r["findings_ledger"]], "No ledger entries."),
+        "<h2>Policy</h2>",
+        _kv([("Approved policy hash", f"<code>{_e(r['policy']['policy_hash'])}</code>")]),
+        _table(["When", "Who", "Policy hash", "Kind"],
+               [[_e(c["at"]), _e(c["by"]), f"<code>{_e(c['policy_hash'])}</code>", _e(c["kind"])] for c in r["policy"]["changes"]],
+               "The policy was never approved."),
+        "<h2>Integrity</h2>",
+        _kv([("Records", _e(r["integrity"]["record_count"])), ("Chain head", f"<code>{_e(r['integrity']['chain_head'])}</code>"),
+             ("Seal reason", _e(r["integrity"]["seal_reason"])), ("Sealed at", _e(r["integrity"]["sealed_at"]))]),
+        "<p class='muted'>Verify this report with <code>trainman verify &lt;bundle&gt; --pubkey &lt;install key&gt;</code>. "
+        "Verification proves the report is the one Trainman sealed; it proves nothing beyond what Trainman could see.</p>",
+    ]
+    title = f"Trainman report {r['header']['run_id']}"
+    return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            f"<title>{_e(title)}</title><style>{_CSS}</style></head><body><main>{''.join(parts)}</main></body></html>\n")
+
+
+def strip_tags(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", text)
