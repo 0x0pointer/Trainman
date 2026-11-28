@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve-control", help="run the control daemon (unprivileged)")
     sub.add_parser("serve-netd", help="run the watcher (network admin, host namespace)")
+    sub.add_parser("serve-sensor", help="run the passive sensor's supervisor (capture only, host namespace)")
     pp = sub.add_parser("passphrase", help="operator passphrase")
     pp.add_argument("action", choices=["set"])
     sub.add_parser("token", help="print the service token agent-smith uses")
@@ -107,6 +108,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "serve-netd":
         from trainman.enforcer.daemon import main as serve
         os.environ.setdefault("TRAINMAN_STATE", args.state)
+        serve()
+        return 0
+    if args.cmd == "serve-sensor":
+        from trainman.sensor.daemon import main as serve
         serve()
         return 0
     return {"passphrase": cmd_passphrase, "token": cmd_token, "pubkey": cmd_pubkey, "verify": cmd_verify,

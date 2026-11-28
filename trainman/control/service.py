@@ -10,6 +10,7 @@ change is a record in the run's hash-chained stream.
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import ipaddress
 import json
@@ -31,6 +32,7 @@ from trainman.trips.engine import Signal, SoftSignals, registrable_domain
 
 from .auth import Auth, AuthError
 from .netd_client import Netd, NetdError
+from .sensing import SensorMixin
 
 RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 IFNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
@@ -79,6 +81,7 @@ class Run:
         self.shared: set[str] = set()               # addresses already flagged as shared
         self.questions: dict[int, str] = {}         # forwarder serial -> the name asked
         self.learning: tuple | None = None          # the plan groups whose names the forwarder learns
+        self.sensor = None                          # the passive sensor's per-run state (sensing.py)
         self.signals = SoftSignals(self.policy.observe.thresholds if self.policy else {})
         self.recorder = Recorder(directory / "records.jsonl", engagement=meta.get("engagement") or meta["run_id"],
                                  session=meta["run_id"], profile="observe")
@@ -124,9 +127,10 @@ class Run:
         return self.recorder.append(rec)
 
 
-class Service:
+class Service(SensorMixin):
     def __init__(self, state_dir: Path, netd: Netd, *, image_digest: str = "unknown", clock=utcnow,
-                 auth: Auth | None = None):
+                 auth: Auth | None = None, sensor=None):
+        self.sensor = sensor                        # a SensorLink, or None: no passive sensor installed
         self.state = Path(state_dir)
         (self.state / "runs").mkdir(parents=True, exist_ok=True)
         os.chmod(self.state / "runs", RUN_DIR_MODE)
@@ -224,6 +228,8 @@ class Service:
             periods[-1]["to"] = now
         periods.append({"state": "closed" if closed else "open", "from": now, "to": None, "reason": reason})
         run.meta["breaker"] = "closed" if closed else "open"
+        if not closed:
+            run.meta.pop("waiting_for_sensor", None)
         run.record({"type": "control", "action": "breaker_closed" if closed else "breaker_opened", "reason": reason})
         run.save()
 
@@ -267,6 +273,12 @@ class Service:
         # Fail closed: the breaker is closed before anything else is set up.
         await self._netd("apply", run=self._spec(run))
         await self._netd("breaker", run_id=run_id, closed=True)
+        if self.sensor is not None:
+            # The capture starts now, so it is running by the time the policy is approved.
+            try:
+                self.sensor.watch(run_id, bridge, nets)
+            except (OSError, ValueError) as exc:
+                raise ServiceError(503, f"the passive sensor cannot be told to watch this run: {exc}") from None
         return self.status(run_id)
 
     async def propose(self, run_id: str, policy_doc: str | dict, source: str = "wizard") -> dict:
@@ -320,10 +332,20 @@ class Service:
             run.meta["status"] = WAITING_FOR_SOURCES
             run.record({"type": "control", "action": WAITING_FOR_SOURCES, "breaker": "closed"})
             run.save()
+        elif not (ready := self.sensor_ready(run))[0]:
+            # A run is never opened unobserved (FR-47); the ticker opens it once the sensor
+            # captures.
+            self._wait_for_sensor(run, ready[1])
         elif run.policy and run.policy.window.contains(self.clock()):
             await self._breaker(run, closed=False, reason=reason)
         else:
             run.record({"type": "control", "action": "waiting_for_window", "breaker": "closed"})
+
+    def _wait_for_sensor(self, run: Run, why: str) -> None:
+        if not run.meta.get("waiting_for_sensor"):
+            run.meta["waiting_for_sensor"] = True
+            run.record({"type": "control", "action": "waiting_for_sensor", "breaker": "closed", "reason": why})
+            run.save()
 
     @staticmethod
     def _needs_sources(run: Run) -> bool:
@@ -441,6 +463,14 @@ class Service:
             counters = (await self.netd.call("counters", run_id=run_id)).get("counters", {})
         except NetdError as exc:
             run.record({"type": "gap", "reason": f"counters unavailable at the seal: {exc}"})
+        if self.sensor is not None:
+            # What the sensor saw up to the cut belongs in the sealed records; then it stops.
+            await self.ingest_sensor(run)
+            self.flush_traffic(run, force=True)
+            self._close_gap(run, "sensor")
+            run.record({"type": "sensor", "kind": "seal", "capture": self.sensor_status(run)})
+            with contextlib.suppress(OSError):
+                self.sensor.unwatch(run_id)
         self._close_gaps(run)
         if run.meta["status"] == "held":
             self._mark_interrupted(run)
@@ -454,7 +484,7 @@ class Service:
         out.mkdir(exist_ok=True)
         report, html = build_report(meta=run.meta, records=read_records(run.recorder.path), counters=counters,
                                     seal_reason=reason, sealed_at=sealed_at, image_digest=self.image_digest,
-                                    chain_head=head, record_count=count)
+                                    chain_head=head, record_count=count, sensor=self.sensor is not None)
         (out / "report.json").write_text(json.dumps(report, indent=2, sort_keys=True))
         (out / "report.html").write_text(html)
         manifest = build_manifest(
@@ -477,6 +507,9 @@ class Service:
         if not run.sealed:
             raise ServiceError(409, "seal the run before detaching it")
         await self._netd("remove", run_id=run_id)
+        if self.sensor is not None:
+            self.sensor.unwatch(run_id)
+            self.sensor.remove_run(run_id)
         run.meta["detached"] = iso(self.clock())
         run.save()
         return {"detached": True}
@@ -513,6 +546,7 @@ class Service:
             "sources": len([s for s in m["sources"].values() if not s.get("until")]),
             "observer": {"last_seen": iso(self.netd_seen) if self.netd_seen else None,
                          "healthy": self.watcher_healthy()},
+            "sensor": self.sensor_status(run),
             "deny_lists_missing": m.get("deny_missing", []),
         }
 
@@ -552,31 +586,53 @@ class Service:
             self._close_gaps(run)
 
     def _close_gaps(self, run: Run) -> None:
-        if run.meta["gaps"] and run.meta["gaps"][-1]["to"] is None and self.watcher_healthy():
-            run.meta["gaps"][-1]["to"] = iso(self.clock())
-            run.record({"type": "gap", "action": "observer_back", "gap": run.meta["gaps"][-1]})
-            run.save()
+        if self.watcher_healthy():
+            self._close_gap(run, "watcher")
+
+    # Unobserved periods, one open at a time per observer: the watcher and the sensor.
+    @staticmethod
+    def _gap_open(run: Run, kind: str) -> dict | None:
+        return next((g for g in reversed(run.meta["gaps"]) if g.get("kind", "watcher") == kind and g["to"] is None),
+                    None)
+
+    def _open_gap(self, run: Run, kind: str, reason: str, start: dt.datetime) -> None:
+        if self._gap_open(run, kind) is not None:
+            return
+        run.meta["gaps"].append({"kind": kind, "from": iso(start), "to": None, "reason": reason})
+        run.record({"type": "gap", "kind": kind, "reason": f"{reason}; the run is unobserved", "flag": True})
+        run.save()
+
+    def _close_gap(self, run: Run, kind: str) -> None:
+        gap = self._gap_open(run, kind)
+        if gap is None:
+            return
+        gap["to"] = iso(self.clock())
+        run.record({"type": "gap", "action": "observer_back" if kind == "watcher" else f"{kind}_back", "gap": gap})
+        run.save()
 
     async def tick(self) -> None:
-        """Called every second: windows, phases and the observer's heartbeat."""
+        """Called every second: windows, phases, and the watcher's and sensor's health."""
         now = self.clock()
         for run in list(self.runs.values()):
             if run.sealed or not run.policy:
                 continue
             m = run.meta
-            if m["status"] in WATCHED_STATUSES and not self.watcher_healthy() and (
-                    not m["gaps"] or m["gaps"][-1]["to"] is not None):
-                m["gaps"].append({"from": iso(self.netd_seen or now), "to": None, "reason": "observer heartbeat lost"})
-                run.record({"type": "gap", "reason": "observer heartbeat lost; the run is unobserved", "flag": True})
-                run.save()
+            if m["status"] in WATCHED_STATUSES and not self.watcher_healthy():
+                self._open_gap(run, "watcher", "observer heartbeat lost", self.netd_seen or now)
+            try:
+                await self.sensor_tick(run)
+            except ServiceError:
+                pass
             if m["status"] != "active":
                 continue
             inside = run.policy.window.contains(now)
             try:
                 if m["breaker"] == "open" and not inside:
                     await self._breaker(run, closed=True, reason="engagement window ended")
-                elif m["breaker"] == "closed" and inside and self.watcher_healthy():
-                    await self._breaker(run, closed=False, reason="engagement window started")
+                elif m["breaker"] == "closed" and inside and self.watcher_healthy() and self.sensor_ready(run)[0]:
+                    reason = "the passive sensor is capturing" if m.pop("waiting_for_sensor", None) else \
+                        "engagement window started"
+                    await self._breaker(run, closed=False, reason=reason)
                 if m.get("plan_expires") and parse_iso(m["plan_expires"]) <= now:
                     await self._apply(run)
                     run.record({"type": "control", "action": "plan_reapplied", "reason": "a phase ended"})
@@ -657,11 +713,17 @@ class Service:
     def _trip(self, run: Run, violation: dict, ev: dict, *, rule: str, tripped_by: str) -> None:
         if run.meta["breaker"] == "open":
             self._breaker_changed(run, True, f"trip: {rule}")
-        sent = int(ev.get("bytes_out") or 0) + int(ev.get("length") or 0)
+        if ev.get("bytes_unknown"):
+            # Found by the sensor after the fact: what left before the cut is in the flow's
+            # summary, not known at the moment of the trip.
+            before = None
+        else:
+            before = {"sent": int(ev.get("bytes_out") or 0) + int(ev.get("length") or 0),
+                      "received": int(ev.get("bytes_in") or 0)}
         trip = run.record({
             "type": "trip", "source": violation["source"], "dest": violation["dest"], "verdict": "violation",
             "rule": rule, "action": "pause", "time_to_stop_ms": ev.get("time_to_stop_ms"),
-            "time_source": ev.get("ts_source"), "bytes_before_stop": {"sent": sent, "received": int(ev.get("bytes_in") or 0)},
+            "time_source": ev.get("ts_source"), "bytes_before_stop": before,
             "violation_seq": violation["seq"], "tripped_by": tripped_by, "decision": None,
         })
         run.meta["trips"].append({"seq": trip["seq"], "ts": trip["ts"], "rule": rule, "dest": violation["dest"],

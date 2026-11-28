@@ -26,6 +26,24 @@ services:
       - state:/var/lib/trainman
     restart: unless-stopped
 
+  sensor:
+    image: ${TRAINMAN_IMAGE:-trainman:dev}
+    command: ["serve-sensor"]
+    # The run bridges live in the host's network namespace. The sensor parses hostile
+    # traffic, so it runs as its own user, holds the capture capability only (Suricata gets
+    # it from its file), and sees nothing of Trainman's state but its own volume.
+    network_mode: host
+    user: "10002:10001"
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    read_only: true
+    tmpfs: [/tmp, /run, /var/log]
+    environment:
+      TRAINMAN_SENSOR_STATE: /var/lib/trainman-sensor
+    volumes:
+      - sensor:/var/lib/trainman-sensor
+    restart: unless-stopped
+
   control:
     image: ${TRAINMAN_IMAGE:-trainman:dev}
     command: ["serve-control"]
@@ -33,6 +51,8 @@ services:
     environment:
       TRAINMAN_BIND: "0.0.0.0"
       TRAINMAN_IMAGE_DIGEST: ${TRAINMAN_IMAGE_DIGEST:-unknown}
+      # Remove this line to run without the passive sensor; reports then say so.
+      TRAINMAN_SENSOR_STATE: /var/lib/trainman-sensor
     ports:
       - "127.0.0.1:8765:8765"
     cap_drop: [ALL]
@@ -40,8 +60,10 @@ services:
     tmpfs: [/tmp]
     volumes:
       - state:/var/lib/trainman
-    depends_on: [netd]
+      - sensor:/var/lib/trainman-sensor
+    depends_on: [netd, sensor]
     restart: unless-stopped
 
 volumes:
   state: {}
+  sensor: {}

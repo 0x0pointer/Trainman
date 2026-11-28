@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from trainman import __version__
 from trainman.report import keys
+from trainman.sensor.link import SensorLink
 
 from .netd_client import NetdClient
 from .service import Service, ServiceError
@@ -109,8 +110,12 @@ def create_app(service: Service, *, run_background: bool = True, netd_events=Non
 
     @app.get("/health")
     async def health():
-        return {"status": "ok" if service.watcher_healthy() else "degraded", "version": __version__,
-                "watcher": "up" if service.watcher_healthy() else "down",
+        sensor = "absent"
+        if service.sensor is not None:
+            doc = service.sensor.status()
+            sensor = "up" if doc and service.sensor.clock() - float(doc.get("ts", 0)) <= 3 else "down"
+        return {"status": "ok" if service.watcher_healthy() and sensor != "down" else "degraded",
+                "version": __version__, "watcher": "up" if service.watcher_healthy() else "down", "sensor": sensor,
                 "passphrase_set": service.auth.passphrase_set(), "runs": len(service.runs)}
 
     @app.get("/v1/pubkey", dependencies=[Depends(token)])
@@ -187,9 +192,11 @@ async def _ticker(service: Service) -> None:
     while True:
         await asyncio.sleep(1)
         try:
-            await service.tick()
             for run in list(service.runs.values()):
+                # The sensor's counters are read before the tick judges whether it is blind.
+                await service.ingest_sensor(run)
                 await service.ingest_dns(run)
+            await service.tick()
             await service.apply_soft_pauses()
         except Exception as exc:  # the ticker must survive one bad run
             print(f"[trainman] tick failed: {type(exc).__name__}: {exc}", flush=True)
@@ -211,7 +218,11 @@ def main() -> None:
     state = Path(os.environ.get("TRAINMAN_STATE", "/var/lib/trainman"))
     sock = Path(os.environ.get("TRAINMAN_NETD_SOCKET", state / "sock" / "netd.sock"))
     netd = NetdClient(sock)
-    service = Service(state, netd, image_digest=os.environ.get("TRAINMAN_IMAGE_DIGEST", "unknown"))
+    sensor_root = os.environ.get("TRAINMAN_SENSOR_STATE")
+    sensor = SensorLink(Path(sensor_root)) if sensor_root else None
+    service = Service(state, netd, image_digest=os.environ.get("TRAINMAN_IMAGE_DIGEST", "unknown"), sensor=sensor)
+    print(f"[trainman] control {__version__}: passive sensor {'at ' + sensor_root if sensor else 'not installed'}",
+          flush=True)
     app = create_app(service, netd_events=netd.events())
     uvicorn.run(app, host=os.environ.get("TRAINMAN_BIND", "127.0.0.1"),
                 port=int(os.environ.get("TRAINMAN_PORT", "8765")), log_level="warning")

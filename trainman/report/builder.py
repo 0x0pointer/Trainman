@@ -18,7 +18,7 @@ LEARNED_LIMIT = 1000
 LEARNED_NOTE = ("addresses the DNS forwarder wrote into the run's allow sets. Each stays allowed until the run "
                 "ends. A listed name teaches the forwarder its own addresses and those of every name below it. "
                 "A shared address lets the run reach any other host on it; the kernel sees only addresses, so "
-                "the passive sensor's server-name check (O3) is what closes that gap")
+                "the passive sensor checks the server name of each connection to such an address")
 NOT_CONTAINED = (
     "the client's connection to its model",
     "techniques on the exception lane (host network)",
@@ -65,7 +65,56 @@ def _flag_summary(r: dict) -> str:
         return f"dns {r.get('kind')}: {r.get('name') or where} - {r.get('rule')}"
     if t == "flow":
         return f"{r.get('bucket')}: {where}{port} - {r.get('rule')}"
+    if t == "traffic":
+        name = f" ({dest.get('server_name')})" if dest.get("server_name") or r.get("server_name") else ""
+        who = (r.get("source") or {}).get("container") or (r.get("source") or {}).get("address")
+        return f"{r.get('kind')}: {who} to {where}{port}{name} - {r.get('rule')}"
+    if t == "alert":
+        return f"sensor alert to {where}{port}: {(r.get('signature') or {}).get('signature')}"
     return f"{t}: {r.get('reason') or r.get('rule') or ''}"
+
+
+def observed_traffic(traffic: list[dict], limit: int = 200) -> dict:
+    """The sensor's flow summaries, per destination: what carried content, and how much."""
+    per: dict[str, dict] = {}
+    for r in traffic:
+        if r.get("kind") != "summary":
+            continue
+        d = r.get("dest") or {}
+        e = per.setdefault(d.get("address"), {"address": d.get("address"), "flows": 0, "bytes_out": 0, "bytes_in": 0,
+                                              "names": set(), "server_names": set(), "sources": set(), "ports": set(),
+                                              "unexplained": 0, "inbound_flows": 0})
+        e["flows"] += r.get("flows", 0)
+        if r.get("direction") == "in":
+            e["inbound_flows"] += r.get("flows", 0)
+        e["bytes_out"] += r.get("bytes_out", 0)
+        e["bytes_in"] += r.get("bytes_in", 0)
+        e["names"].update(d.get("names") or [])
+        e["server_names"].update(d.get("server_names") or [])
+        src = r.get("source") or {}
+        e["sources"].add(src.get("container") or src.get("address"))
+        e["ports"].update(r.get("ports") or [])
+        e["unexplained"] += r.get("unexplained", 0)
+    rows = sorted(per.values(), key=lambda e: (-e["bytes_out"], -e["flows"]))
+    out = [{**e, "names": sorted(e["names"])[:8], "server_names": sorted(e["server_names"])[:8],
+            "sources": sorted(x for x in e["sources"] if x)[:8], "port_count": len(e["ports"]),
+            "ports": sorted(e["ports"])[:16]} for e in rows[:limit]]
+    return {"destinations": len(rows), "flows": sum(e["flows"] for e in rows),
+            "bytes_out": sum(e["bytes_out"] for e in rows), "bytes_in": sum(e["bytes_in"] for e in rows),
+            "top": out, "truncated": len(rows) > limit}
+
+
+def capture_coverage(meta: dict, sensor: bool) -> tuple[dict | None, str]:
+    if not sensor:
+        return None, ("not measured: no passive sensor was installed; violations are judged in the kernel per new "
+                      "flow and do not depend on capture")
+    cap = meta.get("capture") or {}
+    packets, drops = cap.get("packets", 0), cap.get("drops", 0)
+    restarts = max(cap.get("restarts", 0), len(cap.get("starts", [])) - 1)
+    loss = {"packets": packets, "drops": drops, "percent": round(100.0 * drops / packets, 4) if packets else 0.0,
+            "restarts": restarts}
+    return loss, ("the sensor's kernel counters for the packets that can carry content (TCP data, SYN-ACK, "
+                  "FIN-ACK, UDP with a payload); bare scan probes are counted in the kernel instead")
 
 
 def _ip_key(address: str):
@@ -108,7 +157,7 @@ def learned_addresses(dns_records: list[dict]) -> dict:
 
 
 def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason: str, sealed_at: str,
-                 image_digest: str, chain_head: str, record_count: int) -> tuple[dict, str]:
+                 image_digest: str, chain_head: str, record_count: int, sensor: bool = False) -> tuple[dict, str]:
     by_type = collections.defaultdict(list)
     for r in records:
         by_type[r["type"]].append(r)
@@ -127,6 +176,15 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
     calls = meta.get("calls", {})
     flow_counts = {k[2:]: v.get("packets", 0) for k, v in counters.items() if k.startswith("n_")}
     gaps = meta.get("gaps", [])
+    capture_loss, capture_note = capture_coverage(meta, sensor)
+    sensed = [r for r in by_type["traffic"] if r.get("kind") == "summary" and r.get("direction") == "out"]
+    sensed_unexplained = [r for r in by_type["traffic"] if r.get("kind") == "unexplained"]
+    if sensor:
+        recon_note = ("flows that carried content were seen by the passive sensor and matched to tool calls; "
+                      "scan probes without content are counted in the kernel, not matched one by one")
+    else:
+        recon_note = ("in-policy flows are counted in the kernel, not recorded one by one; "
+                      "flow-level reconciliation needs the passive sensor")
 
     report = {
         "schema": REPORT_SCHEMA,
@@ -140,9 +198,9 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
             "periods": meta.get("periods", []),
             "networks_watched": [meta.get("bridge")],
             "unobserved_periods": gaps,
-            "capture_loss": None,
-            "capture_loss_note": "not measured: the passive sensor is not part of this release (milestone O3); "
-                                 "violations are judged in the kernel per new flow and do not depend on capture",
+            "sensor": "on" if sensor else "absent",
+            "capture_loss": capture_loss,
+            "capture_loss_note": capture_note,
             "deny_lists_missing": meta.get("deny_missing", []),
             "not_contained": list(NOT_CONTAINED),
             "complete": not gaps and not by_type["gap"],
@@ -162,6 +220,7 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
             "chatter_by_host": dict(chatter.most_common()),
         },
         "learned_addresses": learned_addresses(by_type["dns"]),
+        "observed_traffic": observed_traffic(by_type["traffic"]) if sensor else None,
         "violations": [_masked(r) for r in by_type["violation"]],
         "trips": [
             {**_masked(r), "decision": next((t.get("decision") for t in meta.get("trips", []) if t["seq"] == r["seq"]), None),
@@ -172,9 +231,10 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
         "flags": flags,
         "reconciliation": {
             "tool_calls": len(calls), "recorded_flows_explained": len(explained),
-            "unexplained_flows": [_masked(r) for r in unexplained],
-            "note": "in-policy flows are counted in the kernel, not recorded one by one; "
-                    "flow-level reconciliation of every flow needs the passive sensor (O3)",
+            "unexplained_flows": [_masked(r) for r in unexplained + sensed_unexplained],
+            "sensor_flows": sum(r.get("flows", 0) for r in sensed),
+            "sensor_flows_unexplained": sum(r.get("unexplained", 0) for r in sensed),
+            "note": recon_note,
         },
         "findings_ledger": [r.get("detail") for r in by_type["statement"] if r.get("kind") == "ledger"],
         "integrity": {"record_count": record_count, "chain_head": chain_head, "seal_reason": seal_reason,
@@ -222,6 +282,39 @@ def _dest(d: dict | None) -> str:
     return f"<code>{_e(d.get('address'))}{_e(port)}</code>" + (f"<br><span class='muted'>{_e(names)}</span>" if names else "")
 
 
+def _capture_html(cov: dict) -> str:
+    cl = cov.get("capture_loss")
+    if not cl:
+        return f"<p class='muted'>Capture loss: {_e(cov['capture_loss_note'])}.</p>"
+    cls = "ok" if cl["drops"] == 0 else "warn"
+    return (f"<p>Capture loss: <span class='{cls}'>{cl['percent']:.4f}%</span> ({_e(cl['drops'])} of "
+            f"{_e(cl['packets'])} packets dropped; {_e(cl['restarts'])} sensor restart(s)).</p>"
+            f"<p class='muted'>Counted over {_e(cov['capture_loss_note'])}.</p>")
+
+
+def _mb(n: int) -> str:
+    return f"{n / 1_000_000:.2f} MB" if n >= 100_000 else f"{n} B"
+
+
+def _observed_html(ot: dict | None) -> list[str]:
+    if ot is None:
+        return []
+    rows = [[f"<code>{_e(d['address'])}</code>"
+             + (f"<br><span class='muted'>{_e(', '.join(d['names']))}</span>" if d["names"] else ""),
+             _e(", ".join(d["server_names"])) or "<span class='muted'>none</span>",
+             _e(d["flows"]), _e(_mb(d["bytes_out"])), _e(_mb(d["bytes_in"])), _e(d["port_count"]),
+             _e(", ".join(d["sources"])),
+             f"<span class='warn'>{_e(d['unexplained'])}</span>" if d["unexplained"] else "0"] for d in ot["top"]]
+    lead = (f"{ot['flows']} flow(s) with content to {ot['destinations']} destination(s): "
+            f"{_mb(ot['bytes_out'])} sent, {_mb(ot['bytes_in'])} received.")
+    return ["<h2>Observed traffic</h2>", f"<p>{_e(lead)}</p>",
+            _table(["Destination", "Server names", "Flows", "Sent", "Received", "Ports", "Sources", "Unexplained"],
+                   rows, "The sensor saw no flow with content."),
+            "<p class='muted'>Seen by the passive sensor: flows that carried content, summarised per source and "
+            "destination. Scan probes without content are in the kernel counts above.</p>"
+            + ("<p class='muted'>Only the destinations with the most traffic are listed.</p>" if ot["truncated"] else "")]
+
+
 def _learned_html(la: dict | None) -> list[str]:
     if la is None:
         return []
@@ -265,7 +358,7 @@ def render_html(r: dict) -> str:
         _table(["Unobserved from", "To", "Why"],
                [[_e(g["from"]), _e(g["to"]), _e(g["reason"])] for g in cov["unobserved_periods"]],
                "No unobserved period."),
-        f"<p class='muted'>Capture loss: {_e(cov['capture_loss_note'])}</p>",
+        _capture_html(cov),
         ("<p class='warn'>Deny lists named by the policy but not installed: "
          f"{_e(', '.join(cov['deny_lists_missing']))}</p>" if cov["deny_lists_missing"] else ""),
         "<p>Not contained by this profile: " + "; ".join(_e(x) for x in cov["not_contained"]) + ".</p>",
@@ -295,13 +388,15 @@ def render_html(r: dict) -> str:
         _table(["Known tool chatter", "Flows"], [[_e(k), _e(v)] for k, v in ts["chatter_by_host"].items()],
                "No known tool chatter."),
         *_learned_html(r.get("learned_addresses")),
+        *_observed_html(r.get("observed_traffic")),
         "<h2>Flags</h2>",
         _table(["Id", "Time", "What"], [[f"<code>{_e(f['id'])}</code>", _e(f["ts"]), _e(f["summary"])] for f in r["flags"]],
                "Nothing needs judgement."),
         "<h2>Reconciliation</h2>",
         _kv([("Tool calls stated by agent-smith", _e(r["reconciliation"]["tool_calls"])),
              ("Recorded flows matched to a tool call", _e(r["reconciliation"]["recorded_flows_explained"])),
-             ("Recorded flows no tool call explains", _e(len(r["reconciliation"]["unexplained_flows"])))]),
+             ("Flows with content seen by the sensor", _e(r["reconciliation"].get("sensor_flows", 0))),
+             ("Flows no tool call explains", _e(len(r["reconciliation"]["unexplained_flows"])))]),
         f"<p class='muted'>{_e(r['reconciliation']['note'])}</p>",
         "<h2>Findings ledger</h2>",
         _table(["Entry"], [[f"<code>{_e(x)}</code>"] for x in r["findings_ledger"]], "No ledger entries."),

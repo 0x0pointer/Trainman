@@ -11,15 +11,49 @@ design document itself; fold in what you agree with.
 | O0 proof | **Run on Docker Desktop 29.5.3, Linux arm64 VM (kernel 6.12): 15 of 16 checks pass.** The one fail is a real finding, below. Linux amd64 and arm64 with native Docker are still to run. Results: `tests/spike/RESULTS.md` |
 | O1 watch and stop | Built and unit-tested: watcher (nftables renderer and privileged daemon), NFLOG reader, DNS forwarder, recorder, control daemon, breaker, passphrase approval, pending runs, first-hit trips with the operator's three decisions, sealed and signed report |
 | O2 cover `http()` | agent-smith's side (HTTP worker, loopback guard, `burp_proxy` removal). Not in this repository |
-| O3 evidence | Partly built: soft signals and thresholds (wired for DNS and recorded flows), chatter list, interrupted-call marking, reconciliation of recorded flows, learned addresses with shared-address flags, the full report structure, sign-off, offline `trainman verify`. **Not built:** the passive sensor (Suricata) and therefore capture-loss measurement and flow-level records of in-policy traffic, and the drill-down review UI (`report.html` serves as the review view for now) |
+| O3 evidence | Built on Trainman's side: the passive sensor (one Suricata per run bridge, capture capability only) with the server-name check (FR-12), capture loss, the blind-sensor hold (FR-47), flow summaries, upload and unexplained-flow signals and reconciliation; soft signals and thresholds, chatter list, interrupted-call marking, learned addresses with shared-address flags, the full report, sign-off, offline `trainman verify`. **O3 spike on Docker Desktop: 13 of 13 checks pass** (`tests/spike/RESULTS-O3.md`). **Not built:** the drill-down review UI (`report.html` serves as the review view for now) |
 | O4 default in agent-smith | agent-smith's side; the contract is in [operating.md](operating.md) |
 | Track B (Enforce) | Not built. `profile: enforce` is refused with HTTP 422 |
 
 Acceptance tests covered by unit tests, without Docker: **12** (only the approved policy
 is ever loaded), **13** (an altered record breaks the chain), **16/23** (only the
 passphrase approves or reopens), **18** (one changed byte is a mismatch) and **27**
-(a trip in one run leaves the other running). Tests **22, 24, 25 and 26** need the
-Docker lab.
+(a trip in one run leaves the other running). On Docker Desktop, the O3 spike covers
+**20** (an unexplained flow is flagged) and **24** (a blind sensor holds the run). Tests
+**22, 25 and 26** still need the full Docker lab with agent-smith.
+
+## What the O3 spike showed on Docker Desktop
+
+Suricata 7.0.10 from Debian trixie, in the image. Final run: 13 of 13 checks pass.
+
+| Check | Result |
+|---|---|
+| Sensor privilege | Suricata runs as uid 10002 with `NET_RAW` and nothing else (`CapEff 0x2000`); its supervisor holds no capability. Trainman's state volume is not visible to it |
+| Breaker waits for the sensor | The capture runs 6 s after attach; the breaker opens only after that |
+| FR-12, a scope name | `https://example.com` on its learned CDN address passes |
+| FR-12, another name | A ClientHello for `www.cloudflare.com` sent to example.com's learned address trips the breaker, 0.6 to 0.9 s after the handshake (the sensor reads a copy, so the cut follows the handshake) |
+| Load | A million masscan probes add one packet to the sensor (the kernel counts them). A 400 MB transfer at 16 Gbit/s: 0 of 12,182 packets lost. The sensor uses 30 MB of memory |
+| Test 24, blind sensor | Killing the capture holds the run within 1.8 s; stopping the sensor container holds it within 2.7 to 3.5 s. Each unobserved period is in the report. The restarted capture counts as ready only once it reports its own counters (6 s) |
+| Test 20, reconciliation | A flow from Kali after its tool call ended is unexplained and flagged; one inside a running call is not |
+| Report | States `sensor: on`, the capture loss, two restarts and both unobserved periods; the bundle verifies offline |
+
+**What the spike changed in the design of the sensor.** Each of these was found by a
+result that did not fit:
+1. **Suricata's own privilege drop keeps network admin.** Its libcap-ng path requires
+   `NET_ADMIN` and `SETPCAP` in the container and keeps `NET_ADMIN` afterwards, which in
+   the host's network namespace could rewrite Trainman's rules. The sensor runs instead
+   as its own user (10002) and Suricata gets `NET_RAW` from a file capability.
+2. **Offloads stay on**, because only network admin can turn them off. Checksums look
+   invalid (checks are off) and packets arrive merged up to 64 KB.
+3. **Any capture filter truncated packets** to Suricata's default packet size, which broke
+   TLS parsing. The packet size is 64 KB.
+4. **Logging every flow does not scale**: 495 MB of output and 572 MB of memory for a
+   scan of 512,000 probes. The capture filter now passes only packets that can carry
+   content (TCP data, SYN-ACK, FIN-ACK, UDP with a payload): 360 KB and 16 MB.
+5. **A restarted capture looked ready too early**: the dead process's last counters were
+   still fresh. Readiness now needs counters from the process that runs now.
+6. **The image's `VOLUME` line** gave every container an anonymous volume at the state
+   path, the sensor included. It is gone; compose mounts each volume where it belongs.
 
 ## What O0 showed on Docker Desktop
 
@@ -79,8 +113,9 @@ decision 'Resolver': the packaged dnsmasq (2.91) writes answers into nftables se
    answered for a name under another registrable domain or for a name the policy does
    not allow (an excluded host, for instance). Every host on such an address is
    reachable. The report lists every learned address with the names that taught it, the
-   names that also resolved to it and the CNAME targets. The server-name check of the
-   passive sensor (O3) closes the gap; until then the flag makes it visible for review.
+   names that also resolved to it and the CNAME targets. The passive sensor's server-name
+   check closes the gap for TLS, QUIC and cleartext HTTP (refinement 14); the flag keeps
+   it visible for review, and covers what has no server name.
 4. **Strict sources default to on, and an approved run waits for its first container.**
    The policy field `observe.strict_sources` (true by default, per FR-45) makes any
    unregistered source on the run network a hard violation. After approval, a run that has
@@ -107,6 +142,31 @@ decision 'Resolver': the packaged dnsmasq (2.91) writes answers into nftables se
    kernel's byte counters of flows marked as violations, until the breaker closed.
 10. **Deny lists** are local files. A list that is named but missing is reported, never
     treated as empty. Feed sync is not built.
+11. **The sensor keeps `NET_RAW` for its lifetime.** The design has it drop to an
+    unprivileged user once its capture is open. It never holds more than `NET_RAW`, as
+    its own user, but it does not drop that one (Suricata's own drop would keep network
+    admin, which is worse).
+12. **One Suricata process per run bridge**, started by a supervisor in one sensor
+    container. A capture cannot be added to a running Suricata, and one process per run
+    keeps each run's capture loss its own. The container count stays one per host.
+13. **The sensor sees content, not probes.** Bare SYN, RST and empty UDP probes, ICMP,
+    IPv6 packets with extension headers, and traffic that stays inside the run network
+    are left out of the capture. The kernel still judges and counts all of them; only the
+    sensor's metadata (names, sizes) is missing for them.
+14. **The server-name check comes after the handshake.** A name outside the policy on a
+    learned address is a hard violation and trips, but the sensor reads a copy, so the
+    ClientHello and the first reply have passed. The trip records the time from the
+    handshake to the cut and no byte count (the flow's summary has it).
+15. **Server names in the scope's ranges.** Any name passes, an excluded name trips, and a
+    name is flagged as unusual when it matches neither the policy nor the names that
+    resolved to that address. Each name is judged once per connection, so a new host
+    header on a kept-alive connection (virtual-host fuzzing) is judged again.
+16. **A blind sensor holds at once.** Any capture exit holds the run, including a crash
+    the supervisor restarts within seconds; those seconds were unobserved. Capture loss
+    is judged over a sliding minute, and only once at least 1,000 packets were seen.
+17. **Flows with content are summarised**, per source and destination, every 30 seconds.
+    Unexplained flows are also recorded one by one, up to 1,000 per run; the summaries
+    count the rest. Suricata's output files are deleted once read.
 
 ## Residual risks found while building
 
@@ -114,6 +174,10 @@ decision 'Resolver': the packaged dnsmasq (2.91) writes answers into nftables se
   target-side content, and it holds the passphrase check. The watcher trusts its
   open-breaker requests. A fix would have the watcher verify proof of the passphrase
   itself, at the cost of the passphrase or a derived key reaching the privileged side.
+- **A compromised sensor can lie.** It can hide server names, invent counters or omit
+  flows. It cannot change rules or reach Trainman's state, and every destination is
+  still judged in the kernel. With `NET_RAW` in the host's network namespace it could send
+  raw packets.
 - **Without B4, attribution is per run only.** In single-run mode (`SMITH_SINGLE_RUN`)
   there is no run network to watch, so agent-smith must create one there too, as the
   design says.
@@ -129,7 +193,8 @@ decision 'Resolver': the packaged dnsmasq (2.91) writes answers into nftables se
 2. **Learned addresses live for the run, with no timer** (refinement 3). A timer would
    trip runs that do exactly what was approved, and it would not close the real gap,
    which is a shared address. The report's learned-address table and the
-   `shared_address` flag make that gap visible; the passive sensor (O3) closes it.
+   `shared_address` flag make that gap visible; the passive sensor's server-name check
+   closes it.
 3. **Strict sources stay on, and an approved run waits for its first container**
    (refinement 4). Refusing the approval instead would have forced agent-smith to
    register containers before approval, against the order in [operating.md](operating.md).

@@ -1,0 +1,89 @@
+{
+  "meta": {
+    "sensor_log_tail": "[trainman-sensor] 0.1.0 up, watching /var/lib/trainman-sensor/want\n[trainman-sensor] 0.1.0 up, watching /var/lib/trainman-sensor/want\n",
+    "control_log_tail": "[trainman] control 0.1.0: passive sensor at /var/lib/trainman-sensor\n"
+  },
+  "engine": "29.5.3 linux/arm64",
+  "kernel": "6.12.76-linuxkit Docker Desktop",
+  "suricata": "This is Suricata version 7.0.10 RELEASE",
+  "results": [
+    {
+      "test": "S-2 the breaker opens only once the sensor captures",
+      "ok": true,
+      "detail": "sensor capturing 6.1 s after attach; breaker open",
+      "sensor_ready_s": 6.1
+    },
+    {
+      "test": "S-1 the sensor holds the capture capability only, as its own user, without Trainman's state",
+      "ok": true,
+      "detail": "trainman Uid: 10002 10002 10002 10002 CapEff: 0000000000000000 CapBnd: 0000000000002000 | Suricata-Main Uid: 10002 10002 10002 10002 CapEff: 0000000000002000 CapBnd: 0000000000002000 | state-not-mounted"
+    },
+    {
+      "test": "S-3 FR-12: a scope name on its learned address passes",
+      "ok": true,
+      "detail": "addr=104.20.23.154 ok=200; status active, trips 0"
+    },
+    {
+      "test": "S-3 FR-12: another server name on the learned address trips the breaker",
+      "ok": true,
+      "detail": "curl code=200 to 104.20.23.154; status held; rule FR-12: server name www.cloudflare.com is not in the policy on a learned address (check 10: on no list); time to stop 888.595 ms (from the handshake)",
+      "time_to_stop_ms": 888.595
+    },
+    {
+      "test": "S-6 reconciliation runs during the run (results after the seal)",
+      "ok": true,
+      "detail": "two flows with content sent: one after its tool call ended, one inside a running call"
+    },
+    {
+      "test": "S-4 a masscan sweep (1M probes) barely touches the sensor",
+      "ok": true,
+      "detail": "done in 23 s; sensor packets 288 -> 289, drops 0",
+      "scan_packets": 1
+    },
+    {
+      "test": "S-4 capture loss under a bulk transfer is measured, and judged",
+      "ok": true,
+      "detail": "400 MB at 16.37 Gbit/s in 10 s; 12182 packets, 0 dropped (0.000%); run active; sensor memory 29.46MiB / 7.75GiB",
+      "loss_percent": 0.0,
+      "packets": 12182
+    },
+    {
+      "test": "S-5 test 24: a killed capture holds the run, with the unobserved period recorded",
+      "ok": [
+        {
+          "kind": "sensor",
+          "from": "2026-11-28T15:50:33.908Z",
+          "to": "2026-11-28T15:50:40.354Z",
+          "reason": "the passive sensor is blind: capture exited: no error given"
+        }
+      ],
+      "detail": "held after 1.8 s; rule FR-47: the passive sensor is blind (capture exited: no error given); gap {'kind': 'sensor', 'from': '2026-11-28T15:50:33.908Z', 'to': '2026-11-28T15:50:40.354Z', 'reason': 'the passive sensor is blind: capture exited: no error given'}",
+      "held_after_s": 1.8
+    },
+    {
+      "test": "S-5 the capture restarts and the run reopens only after the operator resumes",
+      "ok": true,
+      "detail": "capturing again after 6.3 s (restarts 1); breaker open"
+    },
+    {
+      "test": "S-5 test 24: a stopped sensor container holds the run",
+      "ok": true,
+      "detail": "held 2.7 s after the stop; why: the sensor's heartbeat stopped"
+    },
+    {
+      "test": "S-6 test 20: the flow after the call ended is unexplained and flagged; the one inside a call is not",
+      "ok": true,
+      "detail": "unexplained from kali 1, from the running call 0; sensor flows 5"
+    },
+    {
+      "test": "S-7 the sealed report states the sensor, its capture loss and its unobserved periods",
+      "ok": true,
+      "detail": "capture {'drops': 0, 'packets': 12471, 'percent': 0.0, 'restarts': 2}; 2 sensor gaps; observed 5 flows to 3 destinations, 1 MB in"
+    },
+    {
+      "test": "S-7 the bundle verifies offline",
+      "ok": true,
+      "detail": "verified (manifest sha256 d3a1ca238e496949ff34afa3fd1c2528530fa97a6cc49581a43b2aaa9da6eb0e, sign-off: none)"
+    }
+  ]
+}

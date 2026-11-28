@@ -44,10 +44,32 @@ report shows the gap as an unobserved period.
 **Statuses.** `pending` (attached, waiting for approval), `waiting_for_sources`
 (approved, no container registered yet), `active`, `held` (tripped or paused; waiting for
 the operator's decision), `sealed` and `incident`. The breaker is open only while the run
-is `active` and inside its window.
+is `active`, inside its window, and (with the sensor installed) captured by the sensor.
 
 **Roles.** `role` is one of `worker`, `browser`, `scanner`, `kali`, `metasploit`,
 `mobsf`, `zap` or `other`. Only `worker` and `browser` may reach approved dependencies.
+
+## The passive sensor
+
+`compose.yaml` runs it as the `sensor` service. Attach tells it to watch the run's bridge,
+and the breaker opens only once that capture is running and its counters arrive: a run is
+never opened unobserved. `status.sensor` shows `capturing`, the reason when it is not, and
+the run's packets, drops and loss so far. `GET /health` reports `sensor: up|down|absent`.
+
+- **When the sensor goes blind** (its capture exits, its heartbeat stops, or its counters
+  stop for 20 seconds) while the breaker is open, the run is held with the rule
+  `FR-47: the passive sensor is blind`, and the period is recorded as unobserved. The
+  operator resumes as after any trip. The breaker then stays closed until the sensor
+  captures again.
+- **Server names** (TLS, QUIC, HTTP host) on an address learned from DNS must be in the
+  policy; another name trips the breaker. On the scope's address ranges any name passes;
+  an excluded name trips, and a name that fits neither the policy nor the address is
+  flagged.
+- **Rules.** The sensor ships without signatures. Rule files placed in the sensor's volume
+  at `rules/*.rules` are loaded when a capture starts. Their alerts are flagged when the
+  traffic does not go to a scope target.
+- **Without a sensor.** Remove `TRAINMAN_SENSOR_STATE` from the control service. Runs then
+  open without waiting, and the report states `sensor: absent` and no capture loss.
 
 ## Verifying a bundle
 
