@@ -49,7 +49,7 @@ token = ""
 
 
 def sh(*cmd: str, check: bool = True, timeout: int = 900) -> subprocess.CompletedProcess:
-    p = subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(list(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     if check and p.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)[:200]}\n{p.stderr.strip()[-2000:]}")
     return p
@@ -118,6 +118,10 @@ def _docker_user(remove: bool = False) -> None:
     for variant in ("iptables-nft", "iptables-legacy"):
         for r in (f"-i {NET['bridge']} -o {LABNET['bridge']} -j ACCEPT", f"-i {LABNET['bridge']} -o {NET['bridge']} -j ACCEPT"):
             script.append(f"{variant} {'-D' if remove else '-I'} DOCKER-USER {r} 2>/dev/null")
+        # Docker 28 and later drops, in the raw table, packets for a container that arrive
+        # from another bridge. Docker Desktop does not add that rule; Docker Engine on Linux does.
+        for r in (f"-i {NET['bridge']} -d {LABNET['v4']} -j ACCEPT", f"-i {LABNET['bridge']} -d {NET['v4']} -j ACCEPT"):
+            script.append(f"{variant} -t raw {'-D' if remove else '-I'} PREROUTING {r} 2>/dev/null")
     docker("run", "--rm", "--label", LABEL, "--network", "host", "--privileged", LAB, "sh", "-c",
            "; ".join(script) + "; true", check=False)
 
@@ -368,23 +372,28 @@ def s7_report() -> None:
     record("S-7 the bundle verifies offline", pub.returncode == 0, " ".join(pub.stdout.split())[:300])
 
 
-def write_results(meta: dict) -> None:
+def write_results(meta: dict, tag: str = "") -> None:
     eng = docker("version", "--format", "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}", check=False).stdout.strip()
     kernel = docker("info", "--format", "{{.KernelVersion}} {{.OperatingSystem}}", check=False).stdout.strip()
     suri = docker("run", "--rm", "--entrypoint", "suricata", IMAGE, "-V", check=False).stdout.strip()
-    lines = ["# O3 spike results: the passive sensor\n",
+    lines = [f"# O3 spike results: the passive sensor{f' ({tag})' if tag else ''}\n",
              f"- Run at: {dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')}",
              f"- Engine: {eng}; kernel: {kernel}; {suri}", "", "| Result | Check | Detail |", "|---|---|---|"]
     lines += [f"| {'PASS' if r['ok'] else 'FAIL'} | {r['test']} | {r['detail'].replace('|', '/')} |" for r in results]
-    (HERE / "RESULTS-O3.md").write_text("\n".join(lines) + "\n")
-    (HERE / "results-o3.json").write_text(json.dumps({"meta": meta, "engine": eng, "kernel": kernel, "suricata": suri,
-                                                       "results": results}, indent=2))
+    suffix = f"-{tag}" if tag else ""
+    (HERE / f"RESULTS-O3{suffix}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (HERE / f"results-o3{suffix}.json").write_text(json.dumps({"meta": meta, "engine": eng, "kernel": kernel,
+                                                               "suricata": suri, "results": results}, indent=2),
+                                                   encoding="utf-8")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--tag", default="", help="platform name for the result files, e.g. windows or colima")
     args = ap.parse_args()
+    if args.tag and not all(c.isdigit() or c == "-" or "a" <= c <= "z" for c in args.tag):
+        ap.error("--tag is lowercase letters, digits and dashes")
     meta: dict = {}
     try:
         setup()
@@ -402,7 +411,7 @@ def main() -> int:
     finally:
         meta["sensor_log_tail"] = docker("logs", "--tail", "30", "tm-o3-sensor", check=False).stdout[-2000:]
         meta["control_log_tail"] = docker("logs", "--tail", "30", "tm-o3-control", check=False).stdout[-2000:]
-        write_results(meta)
+        write_results(meta, args.tag)
         if not args.keep:
             cleanup()
     return 0 if results and all(r["ok"] for r in results) else 1

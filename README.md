@@ -38,6 +38,13 @@ with a clear message.
   (`report.json`, `report.html`) and a manifest signed with the install's Ed25519 key are
   built at the seal. `trainman verify` checks a bundle offline.
 
+## Platforms
+
+agent-smith runs on a laptop, so Trainman targets Docker Desktop on macOS (tested) and
+Windows (to be tested). On a laptop, Trainman sees only what runs in Docker; see
+[docs/platforms.md](docs/platforms.md) for what that requires from agent-smith, and for
+running the tests on Windows.
+
 ## Quick start
 
 ```sh

@@ -1,0 +1,8 @@
+# Everything here runs inside Linux containers, also when the repository is checked out on
+# Windows. A CRLF line ending breaks a shebang ("python3\r") and shell scripts, so text
+# files keep LF on every platform.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.pdf binary
+*.zip binary

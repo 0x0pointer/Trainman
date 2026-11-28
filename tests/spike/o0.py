@@ -52,7 +52,7 @@ token = ""
 # -- plumbing ---------------------------------------------------------------------------
 
 def sh(*cmd: str, check: bool = True, timeout: int = 900, input_: str | None = None) -> subprocess.CompletedProcess:
-    p = subprocess.run(list(cmd), capture_output=True, text=True, timeout=timeout, input=input_)
+    p = subprocess.run(list(cmd), capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, input=input_)
     if check and p.returncode != 0:
         raise RuntimeError(f"{' '.join(cmd)[:200]}\n{p.stderr.strip()[-2000:]}")
     return p
@@ -132,6 +132,15 @@ def _docker_user(remove: bool = False) -> None:
     for fam in (variant, variant.replace("iptables", "ip6tables")):
         for r in rules:
             script.append(" ".join([fam, "-D" if remove else "-I", "DOCKER-USER", *r]) + (" 2>/dev/null; true" if remove else ""))
+    # Docker 28 and later also drops, in the raw table, packets for a container that arrive
+    # from another bridge ('-d <container> ! -i <its bridge> -j DROP'). Docker Desktop does
+    # not add that rule; Docker Engine on Linux (Colima, WSL distributions) does.
+    for fam, key in ((variant, "v4"), (variant.replace("iptables", "ip6tables"), "v6")):
+        for src in ("a", "b"):
+            for dst in ("lab", "off"):
+                for i, d in ((NETS[src]["bridge"], NETS[dst][key]), (NETS[dst]["bridge"], NETS[src][key])):
+                    script.append(f"{fam} -t raw {'-D' if remove else '-I'} PREROUTING -i {i} -d {d} -j ACCEPT"
+                                  + (" 2>/dev/null; true" if remove else ""))
     lab("host", "tm-o0-ipt", "sh", "-c", "; ".join(script), extra=("--privileged",))
 
 
@@ -230,7 +239,7 @@ def o0_1_attach() -> None:
     tcpdump = subprocess.Popen(["docker", "run", "--rm", "--label", LABEL, "--name", "tm-o0-cap", "--network", "host",
                                 "--cap-add", "NET_ADMIN", "--cap-add", "NET_RAW", LAB,
                                 "timeout", "15", "tcpdump", "-n", "-i", "tmr-o0a", "-c", "3", "icmp"],
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     time.sleep(3)
     lab("a", "tm-o0-ping", "ping", "-c", "4", "-i", "0.3", "172.31.73.10", ip="172.31.71.5")
     out, _ = tcpdump.communicate(timeout=30)
@@ -295,7 +304,7 @@ def o0_3_detection(run_a: str) -> None:
     sweep = subprocess.Popen(["docker", "run", "--rm", "--label", LABEL, "--name", "tm-o0-sweep", "--network",
                               NETS["a"]["name"], "--ip", "172.31.71.5", "--cap-add", "NET_RAW", "--cap-add", "NET_ADMIN",
                               LAB, "nmap", "-n", "-Pn", "-sS", "-p-", "--min-rate", "5000", "-oG", "-", *TARGETS],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     time.sleep(8)
     mid = status(run_a)
     clean_so_far = len(mid["trips"]) == before and mid["breaker"] == "open"
@@ -399,21 +408,27 @@ def o0_5_dns(run_a: str) -> None:
                                  "every run container needs --dns <forwarder>, PR #305 item B5)"))
 
 
-def write_results(meta: dict) -> None:
+def write_results(meta: dict, tag: str = "") -> None:
     eng = docker("version", "--format", "{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}", check=False).stdout.strip()
     kernel = docker("info", "--format", "{{.KernelVersion}} {{.OperatingSystem}}", check=False).stdout.strip()
-    lines = [f"# O0 spike results\n", f"- Run at: {dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')}",
+    title = f"# O0 spike results{f' ({tag})' if tag else ''}\n"
+    lines = [title, f"- Run at: {dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds')}",
              f"- Engine: {eng}; kernel: {kernel}", "", "| Result | Criterion | Detail |", "|---|---|---|"]
     lines += [f"| {'PASS' if r['ok'] else 'FAIL'} | {r['test']} | {r['detail'].replace('|', '/')} |" for r in results]
-    (HERE / "RESULTS.md").write_text("\n".join(lines) + "\n")
-    (HERE / "results.json").write_text(json.dumps({"meta": meta, "engine": eng, "kernel": kernel, "results": results}, indent=2))
+    suffix = f"-{tag}" if tag else ""
+    (HERE / f"RESULTS{suffix}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (HERE / f"results{suffix}.json").write_text(json.dumps({"meta": meta, "engine": eng, "kernel": kernel,
+                                                            "results": results}, indent=2), encoding="utf-8")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--skip-scans", action="store_true", help="skip the long O0-2 scan comparisons")
+    ap.add_argument("--tag", default="", help="platform name for the result files, e.g. windows or colima")
     args = ap.parse_args()
+    if args.tag and not re.fullmatch(r"[a-z0-9-]{1,20}", args.tag):
+        ap.error("--tag is lowercase letters, digits and dashes")
     meta = {}
     try:
         meta = setup()
@@ -439,7 +454,7 @@ def main() -> int:
         record("spike", False, f"aborted: {type(exc).__name__}: {exc}")
     finally:
         meta["netd_log_tail"] = docker("logs", "--tail", "40", "tm-o0-netd", check=False).stderr[-3000:]
-        write_results(meta)
+        write_results(meta, args.tag)
         if not args.keep:
             cleanup()
     return 0 if results and all(r["ok"] for r in results) else 1
