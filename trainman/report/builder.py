@@ -84,8 +84,10 @@ def _sum_traffic(r: dict) -> str:
 
 
 def _sum_control(r: dict) -> str:
-    if r.get("action") == "call_interrupted":
+    if r.get("action") == "call_not_rerun":
         return f"tool call {r.get('call_id')} ({r.get('tool')}) was interrupted and not run again"
+    if r.get("action") in ("monitor_mode", "policy_widened"):
+        return r.get("rule") or r["action"]
     return f"{r.get('action')}: {r.get('rule') or r.get('reason') or ''}".rstrip(": ")
 
 
@@ -132,6 +134,59 @@ def observed_traffic(traffic: list[dict], limit: int = 200) -> dict:
     return {"destinations": len(rows), "flows": sum(e["flows"] for e in rows),
             "bytes_out": sum(e["bytes_out"] for e in rows), "bytes_in": sum(e["bytes_in"] for e in rows),
             "top": out, "truncated": len(rows) > limit}
+
+
+EVIDENCE_LEVEL = ("addresses, ports, names, sizes and timing; no request or response bodies. What agent-smith's "
+                  "own artefacts hold about a request is agent-smith's statement, not Trainman's evidence")
+
+
+def sources_summary(meta: dict, traffic: list[dict]) -> list[dict]:
+    """Per source: what each registered container sent, as the sensor saw it."""
+    per: dict[str, dict] = {}
+    for ip, s in (meta.get("sources") or {}).items():
+        per[ip] = {"address": ip, "container": s.get("name") or None, "role": s.get("role"), "flows": 0,
+                   "bytes_out": 0, "bytes_in": 0, "destinations": set(), "unexplained": 0}
+    for r in traffic:
+        if r.get("kind") != "summary" or r.get("direction") != "out":
+            continue
+        src = r.get("source") or {}
+        e = per.setdefault(src.get("address"), {"address": src.get("address"), "container": src.get("container"),
+                                                 "role": src.get("role"), "flows": 0, "bytes_out": 0, "bytes_in": 0,
+                                                 "destinations": set(), "unexplained": 0})
+        e["flows"] += r.get("flows", 0)
+        e["bytes_out"] += r.get("bytes_out", 0)
+        e["bytes_in"] += r.get("bytes_in", 0)
+        e["destinations"].add((r.get("dest") or {}).get("address"))
+        e["unexplained"] += r.get("unexplained", 0)
+    rows = [{**e, "destinations": len(e["destinations"])} for e in per.values()]
+    return sorted(rows, key=lambda e: (-e["bytes_out"], -e["flows"], e["address"] or ""))
+
+
+def outside_scope(traffic: list[dict], flows: list[dict]) -> list[dict]:
+    """Every destination outside the scope that traffic reached, with the rule that allowed
+    it (design: 'Traffic summary')."""
+    per: dict[tuple, dict] = {}
+
+    def add(address, bucket, rule, names, source, n):
+        e = per.setdefault((address, bucket), {"address": address, "bucket": bucket, "rule": rule, "names": set(),
+                                               "sources": set(), "flows": 0})
+        e["names"].update(names or [])
+        e["sources"].add(source)
+        e["flows"] += n
+
+    for r in traffic:
+        if r.get("kind") == "summary" and r.get("direction") == "out" and r.get("bucket") not in (None, "in_scope"):
+            src = r.get("source") or {}
+            add((r.get("dest") or {}).get("address"), r["bucket"], r.get("rule"), (r.get("dest") or {}).get("names"),
+                src.get("container") or src.get("address"), r.get("flows", 0))
+    for r in flows:
+        if r.get("bucket") not in (None, "in_scope"):
+            src = r.get("source") or {}
+            add((r.get("dest") or {}).get("address"), r["bucket"], r.get("rule"), (r.get("dest") or {}).get("names"),
+                src.get("container") or src.get("address"), 1)
+    rows = [{**e, "names": sorted(e["names"])[:8], "sources": sorted(x for x in e["sources"] if x)[:8]}
+            for e in per.values()]
+    return sorted(rows, key=lambda e: (e["bucket"], -e["flows"]))
 
 
 def capture_coverage(meta: dict, sensor: bool) -> tuple[dict | None, str]:
@@ -229,6 +284,7 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
             "networks_watched": [meta.get("bridge")],
             "unobserved_periods": gaps,
             "sensor": "on" if sensor else "absent",
+            "evidence_level": EVIDENCE_LEVEL,
             "capture_loss": capture_loss,
             "capture_loss_note": capture_note,
             "deny_lists_missing": meta.get("deny_missing", []),
@@ -251,6 +307,8 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
         },
         "learned_addresses": learned_addresses(by_type["dns"]),
         "observed_traffic": observed_traffic(by_type["traffic"]) if sensor else None,
+        "sources_summary": sources_summary(meta, by_type["traffic"]),
+        "outside_scope": outside_scope(by_type["traffic"], by_type["flow"]),
         "violations": [_masked(r) for r in by_type["violation"]],
         "trips": [
             {**_masked(r), "decision": next((t.get("decision") for t in meta.get("trips", []) if t["seq"] == r["seq"]), None),
@@ -345,6 +403,24 @@ def _observed_html(ot: dict | None) -> list[str]:
             + ("<p class='muted'>Only the destinations with the most traffic are listed.</p>" if ot["truncated"] else "")]
 
 
+def _sources_html(sources: list[dict], outside: list[dict]) -> list[str]:
+    out = []
+    if sources:
+        out += ["<h2>Per source</h2>", _table(
+            ["Source", "Role", "Flows with content", "Sent", "Received", "Destinations", "Unexplained"],
+            [[_e(s["container"] or s["address"]), _e(s["role"]), _e(s["flows"]), _e(_mb(s["bytes_out"])),
+              _e(_mb(s["bytes_in"])), _e(s["destinations"]),
+              f"<span class='warn'>{_e(s['unexplained'])}</span>" if s["unexplained"] else "0"] for s in sources],
+            "No sources were registered.")]
+    if outside:
+        out += ["<h2>Destinations outside the scope</h2>", _table(
+            ["Destination", "Allowed as", "Rule", "Flows", "Sources"],
+            [[f"<code>{_e(x['address'])}</code>" + (f"<br><span class='muted'>{_e(', '.join(x['names']))}</span>"
+                                                    if x["names"] else ""),
+              _e(x["bucket"]), _e(x["rule"]), _e(x["flows"]), _e(", ".join(x["sources"]))] for x in outside], "")]
+    return out
+
+
 def _learned_html(la: dict | None) -> list[str]:
     if la is None:
         return []
@@ -392,6 +468,7 @@ def render_html(r: dict) -> str:
         ("<p class='warn'>Deny lists named by the policy but not installed: "
          f"{_e(', '.join(cov['deny_lists_missing']))}</p>" if cov["deny_lists_missing"] else ""),
         "<p>Not contained by this profile: " + "; ".join(_e(x) for x in cov["not_contained"]) + ".</p>",
+        f"<p class='muted'>Evidence level: {_e(cov.get('evidence_level', ''))}.</p>",
         "<h2>Violations and trips</h2>",
         _table(["Time", "Source", "Destination", "Rule", "Time to stop", "Bytes before stop", "Decision"],
                [[_e(t.get("ts")), _e((t.get("source") or {}).get("container") or (t.get("source") or {}).get("address")),
@@ -419,6 +496,7 @@ def render_html(r: dict) -> str:
                "No known tool chatter."),
         *_learned_html(r.get("learned_addresses")),
         *_observed_html(r.get("observed_traffic")),
+        *_sources_html(r.get("sources_summary") or [], r.get("outside_scope") or []),
         "<h2>Flags</h2>",
         _table(["Id", "Time", "What"], [[f"<code>{_e(f['id'])}</code>", _e(f["ts"]), _e(f["summary"])] for f in r["flags"]],
                "Nothing needs judgement."),

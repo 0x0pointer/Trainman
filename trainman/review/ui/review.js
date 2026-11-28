@@ -93,7 +93,7 @@ function category(flag, rec) {
   if (t === "dns" && k === "shared_address") return "shared";
   if (t === "dns") return "dns";
   if (t === "flow") return "third_party";
-  if (t === "control" && rec && rec.action === "call_interrupted") return "interrupted";
+  if (t === "control" && rec && (rec.action === "call_not_rerun" || rec.action === "call_interrupted")) return "interrupted";
   if (t === "control") return "policy";
   return "other";
 }
@@ -339,50 +339,68 @@ function select(id) {
 
 function callIds(c) { return Array.isArray(c) ? c : (c ? [c] : []); }
 
-function describe(rec) {
-  const d = S.data, src = rec.source || {}, dst = rec.dest || {};
-  const rows = [["Time", when(rec.ts)]];
-  if (rec.source) {
-    const who = [src.container, src.role, src.address, src.tool].filter(Boolean).join(" · ");
-    rows.push(["Source", who || "unknown"]);
-    const ids = callIds(src.call_id);
-    if (ids.length) {
-      rows.push(["Tool call", el("div", null, ids.map((id) => {
-        const c = d.calls[id];
-        return el("div", null, el("code", null, id), c ? ` ${c.tool} · ${when(c.start)} → ${c.end ? when(c.end) : "running"}` : "",
-          src.match ? el("span", { class: "muted" }, `  (${src.match} match)`) : "");
-      }))]);
-    } else if (rec.type !== "gap" && rec.type !== "signal") {
-      const own = Object.entries(d.calls).filter(([, c]) => c.container && (c.container === src.container || c.container === src.address));
-      rows.push(["Tool call", el("div", null, el("span", { class: "warn" }, "No tool call explains this."),
-        own.length ? el("div", { class: "muted small" }, "Calls in this container: " + own.slice(0, 6).map(([id, c]) => `${id} ${c.tool} ${when(c.start)} → ${c.end ? when(c.end) : "running"}`).join("; ")) : null)]);
-    }
+function span(c) { return `${when(c.start)} → ${c.end ? when(c.end) : "running"}`; }
+
+function sourceRows(rec) {
+  const src = rec.source;
+  if (!src) return [];
+  const who = [src.container, src.role, src.address, src.tool].filter(Boolean).join(" · ");
+  const rows = [["Source", who || "unknown"]];
+  const ids = callIds(src.call_id);
+  if (ids.length) {
+    rows.push(["Tool call", el("div", null, ids.map((id) => {
+      const c = S.data.calls[id];
+      return el("div", null, el("code", null, id), c ? ` ${c.tool} · ${span(c)}` : "",
+        src.match ? el("span", { class: "muted" }, `  (${src.match} match)`) : "");
+    }))]);
+  } else if (rec.type !== "gap" && rec.type !== "signal") {
+    const own = Object.entries(S.data.calls).filter(([, c]) => c.container && (c.container === src.container || c.container === src.address));
+    const list = own.slice(0, 6).map(([id, c]) => `${id} ${c.tool} ${span(c)}`).join("; ");
+    rows.push(["Tool call", el("div", null, el("span", { class: "warn" }, "No tool call explains this."),
+      own.length ? el("div", { class: "muted small" }, "Calls in this container: " + list) : null)]);
   }
+  return rows;
+}
+
+function destRows(rec) {
+  const rows = [];
   if (rec.dest) {
-    const port = dst.port ? ":" + dst.port : "";
+    const dst = rec.dest, port = dst.port ? ":" + dst.port : "", sni = dst.server_name || rec.server_name;
     rows.push(["Destination", el("div", null, el("code", null, (dst.address || "") + port), dst.proto ? " " + dst.proto : "",
       (dst.names || []).length ? el("div", { class: "muted small" }, "DNS names: " + dst.names.join(", ")) : null,
-      dst.server_name || rec.server_name ? el("div", null, "Server name: ", el("code", null, dst.server_name || rec.server_name)) : null)]);
+      sni ? el("div", null, "Server name: ", el("code", null, sni)) : null)]);
   }
-  if (rec.address && rec.type === "dns") rows.push(["Address", el("code", null, rec.address)]);
-  if (rec.names && rec.type === "dns") rows.push(["Names", rec.names.join(", ")]);
-  if (rec.name && rec.type === "dns") rows.push(["Name", el("code", null, rec.name)]);
-  rows.push(["Rule", rec.rule], ["Check", rec.check], ["Verdict", rec.verdict], ["Bucket", rec.bucket], ["Action", rec.action],
-    ["Detected by", rec.detected_by], ["Tripped by", rec.tripped_by]);
-  if (rec.type === "trip") {
-    const t = d.report.trips.find((x) => x.seq === rec.seq) || {};
-    rows.push(["Time to stop", rec.time_to_stop_ms !== null && rec.time_to_stop_ms !== undefined ? `${Math.round(rec.time_to_stop_ms)} ms` : "n/a"],
-      ["Bytes before stop", rec.bytes_before_stop ? `sent ${bytes(rec.bytes_before_stop.sent)}, received ${bytes(rec.bytes_before_stop.received)}` : "not known at the trip"],
-      ["Operator's decision", t.decision ? `${t.decision} by ${t.decided_by || "?"}` : el("span", { class: "warn" }, "undecided at the seal")]);
+  if (rec.type === "dns") {
+    rows.push(["Address", rec.address ? el("code", null, rec.address) : null], ["Names", rec.names ? rec.names.join(", ") : null],
+      ["Name", rec.name ? el("code", null, rec.name) : null]);
   }
-  if (rec.type === "traffic") rows.push(["Bytes", rec.bytes_out !== undefined ? `sent ${bytes(rec.bytes_out)}, received ${bytes(rec.bytes_in)}` : null],
-    ["Protocol", rec.app_proto], ["Ended", rec.end ? when(rec.end) : null]);
-  if (rec.type === "signal") rows.push(["Signal", `${rec.name}: ${rec.level}`], ["Detail", rec.detail], ["Value", rec.value]);
-  if (rec.type === "gap") rows.push(["Gap", rec.reason || (rec.gap ? `${when(rec.gap.from)} → ${when(rec.gap.to)}` : "")], ["Observer", rec.kind]);
-  if (rec.type === "control") rows.push(["What", rec.action], ["By", rec.by], ["Tool", rec.tool], ["Call", rec.call_id]);
-  if (rec.type === "alert") rows.push(["Signature", rec.signature ? rec.signature.signature : ""]);
-  if (rec.rejudged) rows.push(["Re-judged", rec.rejudged]);
-  return kv(rows);
+  return rows;
+}
+
+function tripRows(rec) {
+  const t = S.data.report.trips.find((x) => x.seq === rec.seq) || {};
+  const ms = rec.time_to_stop_ms;
+  const b = rec.bytes_before_stop;
+  return [["Time to stop", ms === null || ms === undefined ? "n/a" : `${Math.round(ms)} ms`],
+    ["Bytes before stop", b ? `sent ${bytes(b.sent)}, received ${bytes(b.received)}` : "not known at the trip"],
+    ["Operator's decision", t.decision ? `${t.decision} by ${t.decided_by || "?"}` : el("span", { class: "warn" }, "undecided at the seal")]];
+}
+
+const KIND_ROWS = {
+  trip: tripRows,
+  traffic: (r) => [["Bytes", r.bytes_out === undefined ? null : `sent ${bytes(r.bytes_out)}, received ${bytes(r.bytes_in)}`],
+    ["Protocol", r.app_proto], ["Ended", r.end ? when(r.end) : null]],
+  signal: (r) => [["Signal", `${r.name}: ${r.level}`], ["Detail", r.detail], ["Value", r.value]],
+  gap: (r) => [["Gap", r.reason || (r.gap ? `${when(r.gap.from)} → ${when(r.gap.to)}` : "")], ["Observer", r.kind]],
+  control: (r) => [["What", r.action], ["By", r.by], ["Tool", r.tool], ["Call", r.call_id]],
+  alert: (r) => [["Signature", r.signature ? r.signature.signature : ""]],
+};
+
+function describe(rec) {
+  return kv([["Time", when(rec.ts)], ...sourceRows(rec), ...destRows(rec),
+    ["Rule", rec.rule], ["Check", rec.check], ["Verdict", rec.verdict], ["Bucket", rec.bucket], ["Action", rec.action],
+    ["Detected by", rec.detected_by], ["Tripped by", rec.tripped_by],
+    ...(KIND_ROWS[rec.type] ? KIND_ROWS[rec.type](rec) : []), ["Re-judged", rec.rejudged]]);
 }
 
 function showDetail() {

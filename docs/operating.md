@@ -31,7 +31,7 @@ These steps put PR #305 work items B4, B5 and B6 into concrete calls. All routes
 | 5. Tool calls | Send tool-call start and end, and findings-ledger entries | `POST /v1/runs/{run_id}/statements` `{events: [{kind, call_id, tool, at, ...}]}` |
 | 6. Watching | Poll status every second. On `status: held`, pause the run's worker (B6) and show `open_trip` in the Runs UI. A run that stays in `waiting_for_sources` means its containers are not being registered | `GET /v1/runs/{run_id}/status` |
 | 7. Decision | Approve and resume (after proposing the widened policy), resume once, or stop as an incident | `POST /resume` (passphrase) `{decision, approver, policy_hash?}` or `POST /stop` (passphrase) |
-| 8. Re-run | Run again every call listed in `interrupted_calls`: those calls saw a cut network | from `status` |
+| 8. Re-run | Run again every call listed in `interrupted_calls`: those calls saw a cut network. Send the new call's `tool_call_start` with `rerun_of: <interrupted call id>`; an interrupted call that is never run again is flagged at the seal | from `status` |
 | 9. Scan end | At the terminal transition, and before Clear All | `POST /v1/runs/{run_id}/seal` `{reason}` |
 | 10. Attach report | Copy `report.html`, `report.json`, `manifest.json` (and later `signoff.json`) to `logs/smith-events/<id>/trainman/`. Verify on every view and compare the manifest hash with `status.seal.manifest_sha256` | `GET /v1/runs/{run_id}/report/{file}` |
 | 11. Sign-off | The reviewer decides every flag and signs off | `POST /v1/runs/{run_id}/signoff` (passphrase) `{reviewer, verdict, comment, decisions}` |
@@ -45,6 +45,12 @@ report shows the gap as an unobserved period.
 (approved, no container registered yet), `active`, `held` (tripped or paused; waiting for
 the operator's decision), `sealed` and `incident`. The breaker is open only while the run
 is `active`, inside its window, and (with the sensor installed) captured by the sensor.
+
+**Containment status.** `status.containment` is the one value the dashboard's run list
+shows: `{state, profile, with_gaps}`, where `state` is `pending`, `waiting_for_sources`,
+`observing`, `monitor_mode`, `held`, `sealed_not_reviewed`, `incident`, `signed_off` or
+`incident_suspected`. `with_gaps` means part of the run was unobserved. A run with no
+Trainman at all ('no containment') is agent-smith's to show.
 
 **Roles.** `role` is one of `worker`, `browser`, `scanner`, `kali`, `metasploit`,
 `mobsf`, `zap` or `other`. Only `worker` and `browser` may reach approved dependencies.

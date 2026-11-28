@@ -70,6 +70,14 @@ def parse_iso(s: str) -> dt.datetime:
     return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
+LONG_LABEL, LONG_NAME = 40, 100
+
+
+def _long_name(name: str) -> bool:
+    """A name that can carry data out: a label of 40 or more characters, or 100 in all."""
+    return len(name) >= LONG_NAME or any(len(label) >= LONG_LABEL for label in name.split("."))
+
+
 class Run:
     """One run's state: persisted metadata, the approved policy and its record stream."""
 
@@ -321,8 +329,15 @@ class Service(SensorMixin, ReviewMixin):
         run.meta["engagement"] = run.policy.engagement
         run.signals = SoftSignals(run.policy.observe.thresholds)
         run.meta["approvals"].append({"at": iso(self.clock()), "by": approver, "policy_hash": policy_hash_, "kind": kind})
-        run.record({"type": "control", "action": f"policy_{kind}d" if kind == "approve" else "policy_widened",
-                    "policy_hash": policy_hash_, "by": approver})
+        rec = {"type": "control", "action": f"policy_{kind}d" if kind == "approve" else "policy_widened",
+               "policy_hash": policy_hash_, "by": approver}
+        if kind == "widen":
+            rec.update(flag=True, rule="the policy was widened during the scan")
+        run.record(rec)
+        if run.policy.observe.on_violation == "flag" or run.policy.mode == "monitor":
+            # Monitor mode: violations are recorded but nothing trips. A reviewer must know.
+            run.record({"type": "control", "action": "monitor_mode", "by": approver, "flag": True,
+                        "rule": "monitor mode: violations are recorded but do not trip the breaker"})
         await self._apply(run)
         run.save()
 
@@ -389,8 +404,10 @@ class Service(SensorMixin, ReviewMixin):
             at = e.get("at") or iso(self.clock())
             call_id = str(e.get("call_id", ""))[:64]
             if kind == "tool_call_start":
+                # rerun_of names an interrupted call this one runs again (contract step 8).
+                rerun_of = str(e["rerun_of"])[:64] if e.get("rerun_of") else None
                 run.meta["calls"][call_id] = {"tool": str(e.get("tool", ""))[:64], "start": at, "end": None,
-                                              "container": e.get("container")}
+                                              "container": e.get("container"), "rerun_of": rerun_of}
             elif kind == "tool_call_end" and call_id in run.meta["calls"]:
                 run.meta["calls"][call_id]["end"] = at
             run.record({"type": "statement", "kind": kind, "call_id": call_id or None,
@@ -453,6 +470,16 @@ class Service(SensorMixin, ReviewMixin):
                 run.record({"type": "control", "action": "call_interrupted", "call_id": call_id,
                             "tool": c["tool"]})
 
+    def _flag_not_rerun(self, run: Run) -> None:
+        """At the seal: an interrupted call that no later call ran again left its result
+        incomplete, so the reviewer must see it (design: 'Buckets and flags')."""
+        rerun = {c.get("rerun_of") for c in run.meta["calls"].values() if c.get("rerun_of")}
+        for call_id in run.meta["interrupted"]:
+            if call_id not in rerun:
+                run.record({"type": "control", "action": "call_not_rerun", "call_id": call_id,
+                            "tool": run.meta["calls"].get(call_id, {}).get("tool"), "flag": True,
+                            "rule": "a tool call interrupted by a closed breaker was not run again"})
+
     async def seal(self, run_id: str, reason: str) -> dict:
         run = self._run(run_id)
         if run.sealed:
@@ -475,6 +502,7 @@ class Service(SensorMixin, ReviewMixin):
         self._close_gaps(run)
         if run.meta["status"] == "held":
             self._mark_interrupted(run)
+        self._flag_not_rerun(run)
         periods = run.meta["periods"]
         sealed_at = iso(self.clock())
         if periods and periods[-1]["to"] is None:
@@ -551,7 +579,24 @@ class Service(SensorMixin, ReviewMixin):
                          "healthy": self.watcher_healthy()},
             "sensor": self.sensor_status(run),
             "deny_lists_missing": m.get("deny_missing", []),
+            "containment": self._containment(run),
         }
+
+    @staticmethod
+    def _containment(run: Run) -> dict:
+        """One status for the dashboard's run list (design: 'Attachment to the scan')."""
+        m = run.meta
+        if m.get("signoff"):
+            state = "incident_suspected" if m["signoff"]["verdict"] == "incident_suspected" else "signed_off"
+        elif run.sealed:
+            state = "incident" if m["seal"]["reason"] == "incident" else "sealed_not_reviewed"
+        elif m["status"] in ("pending", WAITING_FOR_SOURCES, "held"):
+            state = m["status"]
+        elif run.policy and (run.policy.observe.on_violation == "flag" or run.policy.mode == "monitor"):
+            state = "monitor_mode"
+        else:
+            state = "observing"
+        return {"state": state, "profile": "observe", "with_gaps": bool(m["gaps"])}
 
     def watcher_healthy(self) -> bool:
         return self.netd_seen is not None and self.clock() - self.netd_seen < HEARTBEAT_GAP
@@ -799,7 +844,11 @@ class Service(SensorMixin, ReviewMixin):
                    "name": event.name, "qtype": event.qtype}
             if run.policy:
                 v = evaluate(run.policy, Flow(event.ts, "dns", names=frozenset({event.name})), ctx)
-                rec.update(verdict=v.decision, bucket=v.bucket, rule=v.rule, flag=v.decision != "allow")
+                # Every query is recorded and counted (dns_out_of_policy_names). One query is
+                # a flag of its own only when its name looks like data: a very long label.
+                rec.update(verdict=v.decision, bucket=v.bucket, rule=v.rule)
+                if v.decision != "allow" and _long_name(event.name):
+                    rec.update(flag=True, rule=f"{v.rule}; an unusually long name outside the policy")
                 self._soft(run, run.signals.dns_query(event.ts, event.name, v.decision == "allow"))
             run.record(rec)
         run.save()

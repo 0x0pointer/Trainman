@@ -306,6 +306,13 @@ class SensorMixin:
             return
         for (local, remote, proto, direction), a in sorted(st.traffic.items(), key=lambda kv: kv[1]["first"]):
             src = a["source"]
+            judged = {}
+            if direction == "out" and run.policy is not None:
+                # Which list allowed this destination, for the report's 'outside the scope'.
+                v = self._verdict(run, a["first"], proto, remote, min(a["ports"]) if a["ports"] else None,
+                                  tuple(sorted(run.names.get(remote, ()))), src.get("role", "scanner"),
+                                  self._known(run, local))
+                judged = {"bucket": v.bucket, "rule": v.rule}
             run.record({
                 "type": "traffic", "kind": "summary", "ts": _iso(a["last"]),
                 "window": {"from": _iso(a["first"]), "to": _iso(a["last"])},
@@ -316,6 +323,7 @@ class SensorMixin:
                 "proto": proto, "direction": direction, "flows": a["flows"], "bytes_out": a["bytes_out"],
                 "bytes_in": a["bytes_in"], "ports": sorted(a["ports"])[:32], "port_count": len(a["ports"]),
                 "app_protos": dict(a["apps"]), "call_ids": sorted(map(str, a["calls"])), "unexplained": a["unexplained"],
+                **judged,
             })
         st.traffic.clear()
         st.flushed = now
