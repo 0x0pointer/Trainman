@@ -293,6 +293,117 @@ def run_objects(spec: RunSpec) -> tuple[list[str], list[str], list[str]]:
     return sets, chains, counters
 
 
+def _ip(fam: int) -> str:
+    return "ip" if fam == 4 else "ip6"
+
+
+def _set_lines(name: str, typ: str, interval: bool, elems, flush: bool = True) -> list[str]:
+    t = FAMILY_TABLE
+    flags = " flags interval; auto-merge;" if interval else ""
+    out = [f"add set {t} {name} {{ type {typ};{flags} }}"]
+    if flush:
+        out.append(f"flush set {t} {name}")
+    if elems:
+        out.append(f"add element {t} {name} {{ {', '.join(elems)} }}")
+    return out
+
+
+def _render_sets(spec: RunSpec) -> list[str]:
+    """Static sets are flushed and refilled; learned sets (the forwarder's) are kept."""
+    i = spec.idx
+    out = []
+    for name, typ, elems in ((f"r{i}_src4", "ipv4_addr", spec.sources4), (f"r{i}_src6", "ipv6_addr", spec.sources6),
+                             (f"r{i}_wk4", "ipv4_addr", spec.workers4), (f"r{i}_wk6", "ipv6_addr", spec.workers6),
+                             (f"r{i}_q4", "ipv4_addr", spec.quarantined4),
+                             (f"r{i}_q6", "ipv6_addr", spec.quarantined6)):
+        out += _set_lines(name, typ, False, elems)
+    for g in spec.groups:
+        out += _set_lines(set_name(i, g.key, "s4"), "ipv4_addr", True, g.v4)
+        out += _set_lines(set_name(i, g.key, "s6"), "ipv6_addr", True, g.v6)
+        if g.domains:
+            out += _set_lines(set_name(i, g.key, "l4"), "ipv4_addr", False, (), flush=False)
+            out += _set_lines(set_name(i, g.key, "l6"), "ipv6_addr", False, (), flush=False)
+        for proto, ranges in (("tcp", g.tcp), ("udp", g.udp)):
+            if ranges:
+                out += _set_lines(set_name(i, g.key, proto), "inet_service", True,
+                                  [str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in ranges])
+    return out
+
+
+def _allow_rules(i: int, g: GroupSpec) -> list[str]:
+    """Checks 6 to 9, fetch and chatter. A role-bound group (dependencies) allows its own
+    roles and judges every other source a violation of its check."""
+    out = []
+    for fam in (4, 6):
+        for s in _group_sets(i, g, fam):
+            if g.roles is None:
+                out += _dst_rules(i, g, fam, s, _allow(i, g))
+                continue
+            out += _dst_rules(i, g, fam, s, _allow(i, g), src=f"{_ip(fam)} saddr @r{i}_wk{fam} ")
+            out += _dst_rules(i, g, fam, s, _violation(i, g.check))
+    return out
+
+
+def _render_out(spec: RunSpec, by_cls: dict[str, list[GroupSpec]]) -> list[str]:
+    """Outbound: the evaluation order, ending in check 10."""
+    i = spec.idx
+    rules = [f'oifname "{spec.bridge}" return']           # traffic between containers of the run
+    if spec.strict_sources:
+        rules += [f"ip saddr != @r{i}_src4 {_violation(i, '2')}", f"ip6 saddr != @r{i}_src6 {_violation(i, '2')}"]
+    for g in by_cls.get("exclude", []):                   # check 4
+        rules += [f"{_ip(fam)} daddr @{s} {_violation(i, '4')}" for fam in (4, 6) for s in _group_sets(i, g, fam)]
+    ack = by_cls.get("ack", [])
+    for g in by_cls.get("deny", []):                      # check 5
+        for fam in (4, 6):
+            not_ack = "".join(f"{_ip(fam)} daddr != @{s} " for a in ack for s in _group_sets(i, a, fam))
+            rules += [f"{_ip(fam)} daddr @{s} {not_ack}{_violation(i, '5')}" for s in _group_sets(i, g, fam)]
+    for g in spec.groups:                                 # checks 6 to 9, fetch, chatter
+        if g.cls in ALLOW_CLASSES:
+            rules += _allow_rules(i, g)
+    # DNS that bypassed the forwarder, to the host's own resolvers: recorded as a soft
+    # signal instead of tripping, because Docker's resolver uses these by default.
+    rs = f'{_log(NFLOG_RECORD, f"tm:{i}:rs")} counter name "{counter_name(i, "n_resolver")}" return'
+    for fam, resolvers in ((4, spec.resolvers4), (6, spec.resolvers6)):
+        if resolvers:
+            rules.append(f"{_ip(fam)} daddr {{ {', '.join(resolvers)} }} meta l4proto {{ tcp, udp }} th dport 53 {rs}")
+    rules.append(_violation(i, "10"))                     # check 10: on no list
+    return rules
+
+
+def _render_in(spec: RunSpec, scope: list[GroupSpec]) -> list[str]:
+    """Inbound: callbacks reach listeners from any source; unknown sources are recorded."""
+    i = spec.idx
+    cb = f"counter name \"{counter_name(i, 'n_cb_scope')}\" return"
+    return ([f'iifname "{spec.bridge}" return']
+            + [f"{_ip(fam)} saddr @{s} {cb}" for g in scope for fam in (4, 6) for s in _group_sets(i, g, fam)]
+            + [f"limit rate 20/second burst 40 packets {_log(NFLOG_RECORD, f'tm:{i}:cb')}",
+               f"counter name \"{counter_name(i, 'n_cb_other')}\" return"])
+
+
+def _render_host(spec: RunSpec, scope: list[GroupSpec]) -> list[str]:
+    """The host itself, reached from the run network: only DNS to the forwarder is expected."""
+    i = spec.idx
+    rules = ["meta pkttype != host return",
+             f"meta l4proto {{ tcp, udp }} th dport 53 counter name \"{counter_name(i, 'n_dns')}\" return",
+             "meta l4proto { icmp, icmpv6 } return"]
+    for g in scope:
+        for fam in (4, 6):
+            for s in _group_sets(i, g, fam):
+                rules += _dst_rules(i, g, fam, s, _allow(i, g))
+    return rules + [_violation(i, "h")]
+
+
+def _render_small_chains(i: int) -> list[tuple[str, str]]:
+    """The violation byte counters, the breaker's drop chain, and the quarantine chains."""
+    qblk = f"counter name \"{counter_name(i, 'qblk')}\" drop"
+    return [(f"r{i}_vc_out", f"counter name \"{counter_name(i, 'vb_out')}\" return"),
+            (f"r{i}_vc_in", f"counter name \"{counter_name(i, 'vb_in')}\" return"),
+            (f"b{i}", f"limit rate 20/second burst 40 packets {_log(NFLOG_BREAKER, f'tm:{i}:b')}"),
+            (f"b{i}", f"counter name \"{counter_name(i, 'blk')}\" drop")] + [
+        (f"r{i}_{direction}", f"{ip} {addr} @r{i}_q{fam} {qblk}")
+        for direction, addr in (("qsrc", "saddr"), ("qdst", "daddr")) for fam, ip in ((4, "ip"), (6, "ip6"))]
+
+
 def render_run(spec: RunSpec, existing_sets: set[str] | frozenset[str] = frozenset()) -> str:
     """Create or update one run in place.
 
@@ -302,124 +413,26 @@ def render_run(spec: RunSpec, existing_sets: set[str] | frozenset[str] = frozens
     the policy are deleted at the end, after no rule refers to them any more.
     """
     t, i = FAMILY_TABLE, spec.idx
-    out: list[str] = []
     sets, chains, counters = run_objects(spec)
-
-    def add_set(name: str, typ: str, interval: bool, elems: tuple[str, ...] | list[str], flush: bool = True):
-        flags = " flags interval; auto-merge;" if interval else ""
-        out.append(f"add set {t} {name} {{ type {typ};{flags} }}")
-        if flush:
-            out.append(f"flush set {t} {name}")
-        if elems:
-            out.append(f"add element {t} {name} {{ {', '.join(elems)} }}")
-
-    add_set(f"r{i}_src4", "ipv4_addr", False, spec.sources4)
-    add_set(f"r{i}_src6", "ipv6_addr", False, spec.sources6)
-    add_set(f"r{i}_wk4", "ipv4_addr", False, spec.workers4)
-    add_set(f"r{i}_wk6", "ipv6_addr", False, spec.workers6)
-    add_set(f"r{i}_q4", "ipv4_addr", False, spec.quarantined4)
-    add_set(f"r{i}_q6", "ipv6_addr", False, spec.quarantined6)
-    for g in spec.groups:
-        add_set(set_name(i, g.key, "s4"), "ipv4_addr", True, g.v4)
-        add_set(set_name(i, g.key, "s6"), "ipv6_addr", True, g.v6)
-        if g.domains:
-            add_set(set_name(i, g.key, "l4"), "ipv4_addr", False, (), flush=False)
-            add_set(set_name(i, g.key, "l6"), "ipv6_addr", False, (), flush=False)
-        for proto, ranges in (("tcp", g.tcp), ("udp", g.udp)):
-            if ranges:
-                add_set(set_name(i, g.key, proto), "inet_service", True,
-                        [str(lo) if lo == hi else f"{lo}-{hi}" for lo, hi in ranges])
+    out = _render_sets(spec)
     out += [f"add counter {t} {c}" for c in counters]
     for c in chains:
         out += [f"add chain {t} {c}", f"flush chain {t} {c}"]
-
-    def rule(chain: str, body: str):
-        out.append(f"add rule {t} {chain} {body}")
-
-    o = f"r{i}_out"
-    br = f'"{spec.bridge}"'
-    rule(o, f"oifname {br} return")                       # traffic between containers of the run
-    if spec.strict_sources:
-        rule(o, f"ip saddr != @r{i}_src4 {_violation(i, '2')}")
-        rule(o, f"ip6 saddr != @r{i}_src6 {_violation(i, '2')}")
     by_cls: dict[str, list[GroupSpec]] = {}
     for g in spec.groups:
         by_cls.setdefault(g.cls, []).append(g)
-    for g in by_cls.get("exclude", []):                   # check 4
-        for fam in (4, 6):
-            for s in _group_sets(i, g, fam):
-                rule(o, f"{'ip' if fam == 4 else 'ip6'} daddr @{s} {_violation(i, '4')}")
-    ack = by_cls.get("ack", [])
-    for g in by_cls.get("deny", []):                      # check 5
-        for fam in (4, 6):
-            ip = "ip" if fam == 4 else "ip6"
-            not_ack = "".join(f"{ip} daddr != @{s} " for a in ack for s in _group_sets(i, a, fam))
-            for s in _group_sets(i, g, fam):
-                rule(o, f"{ip} daddr @{s} {not_ack}{_violation(i, '5')}")
-    for g in spec.groups:                                 # checks 6 to 9, fetch, chatter
-        if g.cls not in ALLOW_CLASSES:
-            continue
-        for fam in (4, 6):
-            for s in _group_sets(i, g, fam):
-                if g.roles is not None:
-                    wk = f"{'ip' if fam == 4 else 'ip6'} saddr @r{i}_wk{fam} "
-                    for r in _dst_rules(i, g, fam, s, _allow(i, g), src=wk):
-                        rule(o, r)
-                    for r in _dst_rules(i, g, fam, s, _violation(i, g.check)):
-                        rule(o, r)
-                else:
-                    for r in _dst_rules(i, g, fam, s, _allow(i, g)):
-                        rule(o, r)
-    if spec.resolvers4 or spec.resolvers6:
-        # DNS that bypassed the forwarder, to the host's own resolvers: recorded as a soft
-        # signal instead of tripping, because Docker's resolver uses these by default.
-        rs = f'{_log(NFLOG_RECORD, f"tm:{i}:rs")} counter name "{counter_name(i, "n_resolver")}" return'
-        if spec.resolvers4:
-            rule(o, f"ip daddr {{ {', '.join(spec.resolvers4)} }} meta l4proto {{ tcp, udp }} th dport 53 {rs}")
-        if spec.resolvers6:
-            rule(o, f"ip6 daddr {{ {', '.join(spec.resolvers6)} }} meta l4proto {{ tcp, udp }} th dport 53 {rs}")
-    rule(o, _violation(i, "10"))                          # check 10: on no list
-
-    # Inbound: callbacks reach listeners from any source; unknown sources are recorded.
-    n = f"r{i}_in"
-    rule(n, f"iifname {br} return")
     scope = by_cls.get("scope", [])
-    for g in scope:
-        for fam in (4, 6):
-            for s in _group_sets(i, g, fam):
-                rule(n, f"{'ip' if fam == 4 else 'ip6'} saddr @{s} counter name \"{counter_name(i, 'n_cb_scope')}\" return")
-    rule(n, f"limit rate 20/second burst 40 packets {_log(NFLOG_RECORD, f'tm:{i}:cb')}")
-    rule(n, f"counter name \"{counter_name(i, 'n_cb_other')}\" return")
-
-    # The host itself, reached from the run network: only DNS to the forwarder is expected.
-    h = f"r{i}_host"
-    rule(h, "meta pkttype != host return")
-    rule(h, f"meta l4proto {{ tcp, udp }} th dport 53 counter name \"{counter_name(i, 'n_dns')}\" return")
-    rule(h, "meta l4proto { icmp, icmpv6 } return")
-    for g in scope:
-        for fam in (4, 6):
-            for s in _group_sets(i, g, fam):
-                for r in _dst_rules(i, g, fam, s, _allow(i, g)):
-                    rule(h, r)
-    rule(h, _violation(i, "h"))
-
-    rule(f"r{i}_vc_out", f"counter name \"{counter_name(i, 'vb_out')}\" return")
-    rule(f"r{i}_vc_in", f"counter name \"{counter_name(i, 'vb_in')}\" return")
-    b = f"b{i}"
-    rule(b, f"limit rate 20/second burst 40 packets {_log(NFLOG_BREAKER, f'tm:{i}:b')}")
-    rule(b, f"counter name \"{counter_name(i, 'blk')}\" drop")
-    qblk = f"counter name \"{counter_name(i, 'qblk')}\" drop"
-    for direction, addr in (("qsrc", "saddr"), ("qdst", "daddr")):
-        rule(f"r{i}_{direction}", f"ip {addr} @r{i}_q4 {qblk}")
-        rule(f"r{i}_{direction}", f"ip6 {addr} @r{i}_q6 {qblk}")
-
+    for chain, rules in ((f"r{i}_out", _render_out(spec, by_cls)), (f"r{i}_in", _render_in(spec, scope)),
+                         (f"r{i}_host", _render_host(spec, scope))):
+        out += [f"add rule {t} {chain} {r}" for r in rules]
+    out += [f"add rule {t} {chain} {r}" for chain, r in _render_small_chains(i)]
+    br = f'"{spec.bridge}"'
     for m, c in (("run_out", f"r{i}_out"), ("run_in", f"r{i}_in"), ("run_host", f"r{i}_host"),
                  ("run_vc_out", f"r{i}_vc_out"), ("run_vc_in", f"r{i}_vc_in"),
                  *((m, f"r{i}_{c}") for m, c in QUARANTINE_MAPS.items())):
         out.append(f"add element {t} {m} {{ {br} : jump {c} }}")
-    for stale in sorted(set(existing_sets) - set(sets)):
-        if stale.startswith(run_prefix(i)):
-            out.append(f"delete set {t} {stale}")
+    out += [f"delete set {t} {stale}" for stale in sorted(set(existing_sets) - set(sets))
+            if stale.startswith(run_prefix(i))]
     return "\n".join(out) + "\n"
 
 
