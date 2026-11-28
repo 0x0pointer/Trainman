@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Trainman">
+  <title>Trainman</title>
+  <defs>
+    <clipPath id="tile"><rect width="64" height="64" rx="13"/></clipPath>
+  </defs>
+  <rect width="64" height="64" rx="13" fill="#2d2b55"/>
+  <g clip-path="url(#tile)">
+    <path d="M11 64 27.5 45M53 64 36.5 45" fill="none" stroke="#7b78ff" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M15.4 59H48.6M19.7 54H44.3M23.5 49.6H40.5" fill="none" stroke="#7b78ff" stroke-opacity="0.5" stroke-width="1.6"/>
+    <rect x="30.4" y="33" width="3.2" height="14" fill="#bcb9d6"/>
+    <rect x="22" y="6" width="20" height="30" rx="6" fill="#0d0b20"/>
+    <rect x="22" y="6" width="20" height="30" rx="6" fill="none" stroke="#7b78ff" stroke-opacity="0.45"/>
+    <circle cx="32" cy="15" r="5.2" fill="#5bf29b"/>
+    <circle cx="32" cy="15" r="7.4" fill="none" stroke="#5bf29b" stroke-opacity="0.35" stroke-width="1.2"/>
+    <circle cx="32" cy="27.5" r="5.2" fill="#4a1f33"/>
+  </g>
+  <rect x="0.5" y="0.5" width="63" height="63" rx="12.5" fill="none" stroke="#7b78ff" stroke-opacity="0.35"/>
+</svg>

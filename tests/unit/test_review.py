@@ -63,6 +63,10 @@ def test_the_page_is_static_and_locked_down(client):
     assert "default-src 'none'" in csp and "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
     assert page.headers["referrer-policy"] == "no-referrer"
     assert c.get("/review-assets/review.js").headers["content-type"].startswith("text/javascript")
+    # The mark (header and favicon) comes from the page's own origin, as its CSP allows.
+    logo = c.get("/review-assets/logo.svg")
+    assert logo.headers["content-type"].startswith("image/svg+xml") and "<script" not in logo.text
+    assert 'href="/review-assets/logo.svg"' in page.text
     assert c.get("/review-assets/../service.py").status_code == 404
     assert c.get("/review/..%2Fsecrets").status_code == 404
 

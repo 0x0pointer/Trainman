@@ -11,6 +11,7 @@ import collections
 import html
 import ipaddress
 import re
+from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 REPORT_SCHEMA = "trainman.report/1"
@@ -351,17 +352,40 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
 
 # -- HTML ---------------------------------------------------------------------------------
 
+# The NullPointer palette, as agent-smith's dashboard and the review page use it. Dark on
+# screen; printed, it turns light, since a browser leaves dark backgrounds out by default.
 _CSS = """
-:root{--fg:#1a1d21;--muted:#5b6470;--line:#e2e5e9;--bg:#fff;--bad:#b42318;--warn:#9a6700;--ok:#1a7f37;--chip:#f3f4f6}
-@media(prefers-color-scheme:dark){:root{--fg:#e6e8eb;--muted:#9aa3ad;--line:#2c3238;--bg:#14171a;--bad:#ff7b72;--warn:#e3b341;--ok:#56d364;--chip:#1f2428}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,Segoe UI,sans-serif}
-main{max-width:1080px;margin:0 auto;padding:32px 24px 64px}h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:36px 0 10px;padding-top:8px;border-top:1px solid var(--line)}
-.muted{color:var(--muted)}.chip{display:inline-block;padding:2px 9px;border-radius:999px;background:var(--chip);font-size:13px;margin-right:6px}
-.bad{color:var(--bad)}.warn{color:var(--warn)}.ok{color:var(--ok)}table{border-collapse:collapse;width:100%;font-size:14px;margin:6px 0}
-th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600}
-code{font:13px ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all}.kv td:first-child{width:220px;color:var(--muted)}
-.lead{font-size:16px;margin:14px 0 0}
+:root{color-scheme:dark;--bg:#13112e;--panel:#191735;--fg:#e8e6f0;--bright:#fff;--muted:#9b98b8;--dim:#8683ad;
+--line:rgba(123,120,255,.14);--line-strong:rgba(123,120,255,.28);--green:#5bf29b;--purple:#7b78ff;
+--ok:#5bf29b;--warn:#ffab70;--bad:#ff8587;--code:#cfcdf0;
+--font:ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+--mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 var(--font);-webkit-font-smoothing:antialiased}
+main{max-width:1080px;margin:0 auto;padding:28px 24px 64px}a{color:var(--purple)}
+.brand{display:flex;align-items:center;gap:10px;padding-bottom:18px;margin-bottom:22px;border-bottom:1px solid var(--line)}
+.brand svg{width:34px;height:34px;flex:none}.brand b{display:block;color:var(--bright);font-size:16px;letter-spacing:-.01em}
+.brand small{display:block;color:var(--green);font-size:11px;font-weight:600;letter-spacing:.12em;text-transform:uppercase}
+h1,h2{color:var(--bright);font-weight:600;letter-spacing:-.005em}h1{font-size:24px;margin:0 0 4px}
+h2{font-size:16px;margin:34px 0 10px;padding-top:16px;border-top:1px solid var(--line)}
+.muted{color:var(--muted)}.bad{color:var(--bad)}.warn{color:var(--warn)}.ok{color:var(--ok)}
+.lead{font-size:15px;margin:18px 0 0;padding:12px 16px;background:var(--panel);border:1px solid var(--line);
+border-left:3px solid var(--ok);border-radius:10px}.lead:has(.warn){border-left-color:var(--warn)}.lead:has(.bad){border-left-color:var(--bad)}
+.chip{display:inline-block;padding:1px 8px;border-radius:999px;font:700 11px/1.6 var(--mono);letter-spacing:.03em;color:var(--muted);
+border:1px solid currentColor;background:color-mix(in srgb,currentColor 12%,transparent);margin-right:6px}
+table{border-collapse:collapse;width:100%;font-size:13px;margin:8px 0;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:7px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font:600 11px/1.4 var(--mono);text-transform:uppercase;letter-spacing:.05em;border-bottom-color:var(--line-strong)}
+code{font:12.5px var(--mono);word-break:break-all;color:var(--code)}
+.kv td:first-child{width:230px;color:var(--dim);font:600 11px/1.8 var(--mono);text-transform:uppercase;letter-spacing:.05em}
+@media print{:root{color-scheme:light;--bg:#fff;--panel:#f6f6fb;--fg:#1a1840;--bright:#13112e;--muted:#55527a;--dim:#55527a;
+--line:#e0dff0;--line-strong:#c4c2e2;--green:#0e8a4d;--purple:#4c48d6;--ok:#0e8a4d;--warn:#b45309;--bad:#c4161c;--code:#1a1840}
+main{max-width:none;padding:0}h2{break-after:avoid}tr{break-inside:avoid}}
 """
+# The Trainman mark (the review page's logo), inline so the report stays one file.
+try:
+    _MARK = (Path(__file__).resolve().parent.parent / "review" / "ui" / "logo.svg").read_text(encoding="utf-8").strip()
+except OSError:
+    _MARK = ""
 
 
 def _e(v) -> str:
@@ -529,6 +553,7 @@ def render_html(r: dict) -> str:
     completeness = ("<span class='ok'>The observer saw the whole run.</span>" if cov["complete"]
                     else "<span class='warn'>Parts of the run were not observed; see coverage.</span>")
     parts = [
+        f"<header class='brand'>{_MARK}<span><b>Trainman</b><small>Scan traffic report</small></span></header>",
         f"<h1>Trainman scan report</h1><p class='muted'>{_e(h['engagement'])} &middot; run <code>{_e(h['run_id'])}</code></p>",
         f"<p class='lead'>{verdict} {completeness}</p>",
         "<h2>Header</h2>",

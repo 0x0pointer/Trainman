@@ -26,7 +26,7 @@ from .reviewing import ReviewError
 from .service import Service, ServiceError
 
 UI = Path(__file__).resolve().parent.parent / "review" / "ui"
-UI_ASSETS = {"review.js": "text/javascript", "review.css": "text/css"}
+UI_ASSETS = {"review.js": "text/javascript", "review.css": "text/css", "logo.svg": "image/svg+xml"}
 # The review page shows target-side content. It runs only its own script, talks only to
 # this daemon, and cannot be framed.
 REVIEW_HEADERS = {
