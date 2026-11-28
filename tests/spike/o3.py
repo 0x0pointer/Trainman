@@ -179,6 +179,7 @@ def start_run() -> float:
         "scope": {"cidrs": [LABNET["v4"]], "hosts": ["example.com"], "ports": {"tcp": "1-65535", "udp": "1-65535"}},
         "observe": {"on_violation": "pause", "chatter": "none"},
         "oob": {"suffixes": []},
+        "exception_lane": {"enabled": True, "techniques": ["decoy-scan"]},
     }
     p = api("POST", f"/v1/runs/{RUN_ID}/policy", {"policy": policy})
     api("POST", f"/v1/runs/{RUN_ID}/sources", {"containers": [
@@ -302,6 +303,48 @@ def s5_blind() -> None:
     resume_if_held()
 
 
+def s8_quarantine() -> None:
+    """FR-19: one source is cut off in both directions; the rest of the run keeps working."""
+    fetch = ("curl", "-s", "-o", "/dev/null", "-m", "4", "-w", "%{http_code}", f"http://{BULK}:8000/small")
+    api("POST", f"/v1/runs/{RUN_ID}/quarantine", {"ip": "172.31.75.7", "reason": "o3 spike", "by": "o3-spike"})
+    cut = in_run("172.31.75.7", *fetch).stdout.strip()
+    other = in_run("172.31.75.31", *fetch).stdout.strip()
+    st = status()
+    record("S-8 FR-19: a quarantined source is cut off while the rest of the run works",
+           cut != "200" and other == "200" and st["breaker"] == "open" and st["status"] == "active",
+           f"quarantined source got {cut or 'nothing'}; another source got {other}; breaker {st['breaker']}")
+    api("POST", f"/v1/runs/{RUN_ID}/release", {"ip": "172.31.75.7", "passphrase": PASSPHRASE, "approver": "o3-spike"})
+    back = in_run("172.31.75.7", *fetch).stdout.strip()
+    record("S-8 a released source works again", back == "200", f"after release: {back}")
+
+
+def s9_exception_lane() -> None:
+    """FR-16: a host-network technique, checked against the policy and recorded on the host
+    interface the targets are routed through."""
+    try:
+        api("POST", f"/v1/runs/{RUN_ID}/exception", {"technique": "arp-poison", "targets": [LABNET["v4"]]})
+        refused = False
+    except RuntimeError as exc:
+        refused = " 403 " in str(exc)
+    start = api("POST", f"/v1/runs/{RUN_ID}/exception", {"technique": "decoy-scan", "targets": [LABNET["v4"]],
+                                                         "call_id": "lane-1"})
+    xid = start["xid"]
+    st = wait_for(lambda s: s["exceptions"][xid]["capturing"], 30)
+    capturing = st["exceptions"][xid]["capturing"]
+    docker("run", "--rm", "--label", LABEL, "--network", "host", "--cap-add", "NET_RAW", "--cap-add", "NET_ADMIN", LAB,
+           "sh", "-c", f"nmap -n -sS -Pn -p 8000 -D 172.31.76.99,ME {BULK} >/dev/null 2>&1; "
+                       f"curl -s -o /dev/null -m 5 http://{BULK}:8000/small", check=False, timeout=120)
+    time.sleep(14)                  # unanswered decoy flows end on Suricata's 10-second timeout
+    end = api("POST", f"/v1/runs/{RUN_ID}/exception/{xid}/end")
+    seen = end["seen"].get(BULK, {})
+    iface = json.loads(docker("exec", "tm-o3-sensor", "cat", "/var/lib/trainman-sensor/status.json",
+                              check=False).stdout or "{}").get("captures", {}).get(xid, {}).get("interface")
+    record("S-9 FR-16: an unapproved technique is refused; an approved one is captured on the host interface",
+           refused and capturing and seen.get("flows", 0) >= 1,
+           f"refused unapproved: {refused}; capturing: {capturing} on {iface or 'the routed interface'}; "
+           f"seen at {BULK}: {seen}")
+
+
 def s7_report() -> None:
     api("POST", f"/v1/runs/{RUN_ID}/seal", {"reason": "completed"})
     base = f"/var/lib/trainman/runs/{RUN_ID}/report"
@@ -351,6 +394,8 @@ def main() -> int:
         s6_reconciliation()
         s4_capture_load()
         s5_blind()
+        s8_quarantine()
+        s9_exception_lane()
         s7_report()
     except Exception as exc:
         record("spike", False, f"aborted: {type(exc).__name__}: {exc}")

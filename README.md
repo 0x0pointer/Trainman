@@ -25,7 +25,9 @@ with a clear message.
     and approval state, the operator passphrase check, trip decisions, the hash-chained
     record stream and the signed report. It reads the sensor's output: a server name
     outside the policy on a learned address trips the breaker (FR-12), and a blind sensor
-    holds the run (FR-47).
+    holds the run (FR-47). It also serves the review page, where a reviewer works through
+    the flagged items and signs off, and the operator controls: quarantine of one source,
+    OOB registration and the exception lane.
 - **Judged in the kernel, per new flow.** Allowed destinations return early and are
   counted. Only a flow on no list reaches the last rule, which reports it. A full-port
   sweep that stays in scope produces no reports at all.

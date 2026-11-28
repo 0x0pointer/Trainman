@@ -83,7 +83,7 @@ const GROUPS = [
   ["signal", "Soft signals"], ["unexplained", "Flows no tool call explains"], ["server_name", "Server names"],
   ["shared", "Shared learned addresses"], ["callback", "Callbacks"], ["third_party", "Third-party infrastructure"],
   ["dns", "DNS outside the policy"], ["alert", "Sensor alerts"], ["policy", "Policy changes and modes"],
-  ["interrupted", "Interrupted tool calls"], ["other", "Other"],
+  ["interrupted", "Interrupted tool calls"], ["exception", "Exception-lane runs"], ["other", "Other"],
 ];
 function category(flag, rec) {
   const t = flag.type, k = rec && rec.kind;
@@ -95,6 +95,7 @@ function category(flag, rec) {
   if (t === "flow") return "third_party";
   if (t === "control" && rec && (rec.action === "call_not_rerun" || rec.action === "call_interrupted")) return "interrupted";
   if (t === "control") return "policy";
+  if (t === "exception") return "exception";
   return "other";
 }
 
@@ -394,6 +395,13 @@ const KIND_ROWS = {
   gap: (r) => [["Gap", r.reason || (r.gap ? `${when(r.gap.from)} → ${when(r.gap.to)}` : "")], ["Observer", r.kind]],
   control: (r) => [["What", r.action], ["By", r.by], ["Tool", r.tool], ["Call", r.call_id]],
   alert: (r) => [["Signature", r.signature ? r.signature.signature : ""]],
+  exception: (r) => {
+    const lane = (S.data.report.exception_lane || { runs: [] }).runs.find((x) => x.xid === r.xid) || {};
+    const seen = Object.entries(lane.seen || {}).map(([a, s]) => `${a}: ${s.flows} flows, ${bytes(s.bytes)}, ports ${s.ports.slice(0, 8).join(", ")}`);
+    return [["Technique", r.technique], ["Targets", (r.targets || []).join(", ")], ["Lane run", r.xid],
+      ["Until", lane.end ? when(lane.end) : "still running at the seal"],
+      ["Captured on the host", seen.length ? el("div", null, seen.map((s) => el("div", null, s))) : "nothing captured"]];
+  },
 };
 
 function describe(rec) {

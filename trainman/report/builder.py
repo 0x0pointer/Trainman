@@ -94,6 +94,7 @@ def _sum_control(r: dict) -> str:
 _SUMMARIES = {
     "violation": _sum_hit, "trip": _sum_hit, "gap": _sum_gap, "dns": _sum_dns, "traffic": _sum_traffic,
     "control": _sum_control,
+    "exception": lambda r: f"exception lane: {r.get('technique')} against {', '.join(r.get('targets') or [])}",
     "callback": lambda r: f"callback from {(r.get('source') or {}).get('address')} - {r.get('rule')}",
     "signal": lambda r: f"{r.get('level')} on {r.get('name')}: {r.get('detail')}",
     "flow": lambda r: f"{r.get('bucket')}: {_where(r)} - {r.get('rule')}",
@@ -187,6 +188,21 @@ def outside_scope(traffic: list[dict], flows: list[dict]) -> list[dict]:
     rows = [{**e, "names": sorted(e["names"])[:8], "sources": sorted(x for x in e["sources"] if x)[:8]}
             for e in per.values()]
     return sorted(rows, key=lambda e: (e["bucket"], -e["flows"]))
+
+
+def exception_lane(records: list[dict]) -> dict:
+    """Every run on the exception lane, with what the host capture saw, and every refusal."""
+    runs: dict[str, dict] = {}
+    refused = []
+    for r in records:
+        if r.get("kind") == "refused":
+            refused.append({k: r.get(k) for k in ("ts", "technique", "targets", "call_id", "reason")})
+        elif r.get("kind") == "start":
+            runs[r["xid"]] = {"xid": r["xid"], "technique": r.get("technique"), "targets": r.get("targets"),
+                              "call_id": r.get("call_id"), "start": r.get("ts"), "end": None, "seen": {}}
+        elif r.get("kind") == "end" and r.get("xid") in runs:
+            runs[r["xid"]].update(end=r.get("end"), seen=r.get("seen") or {})
+    return {"runs": list(runs.values()), "refused": refused}
 
 
 def capture_coverage(meta: dict, sensor: bool) -> tuple[dict | None, str]:
@@ -288,6 +304,7 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
             "capture_loss": capture_loss,
             "capture_loss_note": capture_note,
             "deny_lists_missing": meta.get("deny_missing", []),
+            "deny_lists": meta.get("deny_lists", {}),
             "not_contained": list(NOT_CONTAINED),
             "complete": not gaps and not by_type["gap"],
         },
@@ -307,6 +324,7 @@ def build_report(*, meta: dict, records: list[dict], counters: dict, seal_reason
         },
         "learned_addresses": learned_addresses(by_type["dns"]),
         "observed_traffic": observed_traffic(by_type["traffic"]) if sensor else None,
+        "exception_lane": exception_lane(by_type["exception"]),
         "sources_summary": sources_summary(meta, by_type["traffic"]),
         "outside_scope": outside_scope(by_type["traffic"], by_type["flow"]),
         "violations": [_masked(r) for r in by_type["violation"]],
@@ -421,6 +439,21 @@ def _sources_html(sources: list[dict], outside: list[dict]) -> list[str]:
     return out
 
 
+def _lane_html(lane: dict) -> list[str]:
+    runs, refused = lane.get("runs") or [], lane.get("refused") or []
+    if not runs and not refused:
+        return []
+    rows = [[_e(x["technique"]), _e(", ".join(x["targets"] or [])), _e(x["call_id"]),
+             f"{_e(x['start'])} &rarr; {_e(x['end'])}",
+             _e("; ".join(f"{a}: {s['flows']} flows, {s['bytes']} B, ports {', '.join(map(str, s['ports'][:8]))}"
+                          for a, s in sorted(x["seen"].items())) or "nothing captured")] for x in runs]
+    return ["<h2>Exception lane</h2>",
+            "<p class='warn'>Run on the host network, outside the breaker: recorded, not contained.</p>",
+            _table(["Technique", "Targets", "Call", "When", "Captured on the host interface"], rows, "No run."),
+            _table(["Refused", "Targets", "Why"],
+                   [[_e(x["technique"]), _e(", ".join(x["targets"] or [])), _e(x["reason"])] for x in refused], "")]
+
+
 def _learned_html(la: dict | None) -> list[str]:
     if la is None:
         return []
@@ -437,6 +470,51 @@ def _learned_html(la: dict | None) -> list[str]:
             _table(["Address", "Learned for", "Also answered for", "Set", "First seen", ""], rows,
                    "No address was learned."),
             shown, f"<p class='muted'>{_e(LEARNED_NOTE)}.</p>"]
+
+
+def _who(rec: dict) -> str:
+    src = rec.get("source") or {}
+    return _e(src.get("container") or src.get("address"))
+
+
+def _stop(t: dict) -> tuple[str, str]:
+    ms = t.get("time_to_stop_ms")
+    b = t.get("bytes_before_stop")
+    return (_e(f"{ms:.0f} ms" if isinstance(ms, (int, float)) else "n/a"),
+            _e(f"sent {b['sent']}, received {b['received']}" if b else "n/a"))
+
+
+def _trips_html(trips: list[dict], violations: list[dict]) -> list[str]:
+    return [
+        "<h2>Violations and trips</h2>",
+        _table(["Time", "Source", "Destination", "Rule", "Time to stop", "Bytes before stop", "Decision"],
+               [[_e(t.get("ts")), _who(t), _dest(t.get("dest")), _e(t.get("rule")), *_stop(t),
+                 _e(t.get("decision") or "undecided")] for t in trips], "No trips."),
+        _table(["Time", "Source", "Destination", "Rule", "Action"],
+               [[_e(v.get("ts")), _who(v), _dest(v.get("dest")), _e(v.get("rule")), _e(v.get("action"))]
+                for v in violations], "No violations."),
+    ]
+
+
+def _coverage_html(cov: dict) -> list[str]:
+    missing = cov["deny_lists_missing"]
+    return [
+        "<h2>Coverage statement</h2>",
+        f"<p><span class='chip'>profile: {_e(cov['profile'])}</span>"
+        f"<span class='chip'>networks: {_e(', '.join(cov['networks_watched']))}</span></p>",
+        _table(["Breaker", "From", "To", "Why"],
+               [[_e(p["state"]), _e(p["from"]), _e(p["to"]), _e(p.get("reason"))] for p in cov["periods"]], "No periods."),
+        _table(["Unobserved from", "To", "Why"],
+               [[_e(g["from"]), _e(g["to"]), _e(g["reason"])] for g in cov["unobserved_periods"]],
+               "No unobserved period."),
+        _capture_html(cov),
+        f"<p class='warn'>Deny lists named by the policy but not installed: {_e(', '.join(missing))}</p>" if missing else "",
+        "<p>Not contained by this profile: " + "; ".join(_e(x) for x in cov["not_contained"]) + ".</p>",
+        f"<p class='muted'>Evidence level: {_e(cov.get('evidence_level', ''))}.</p>",
+        _table(["Deny list", "Entries", "Fetched", "SHA-256"],
+               [[_e(k), _e(v.get("entries")), _e(v.get("fetched")), f"<code>{_e((v.get('sha256') or '')[:16])}…</code>"]
+                for k, v in sorted((cov.get("deny_lists") or {}).items())], "No deny list was installed."),
+    ]
 
 
 def render_html(r: dict) -> str:
@@ -457,29 +535,8 @@ def render_html(r: dict) -> str:
         _kv([("Target", _e(h["target"])), ("Start / end", f"{_e(h['start'])} &rarr; {_e(h['end'])}"),
              ("Start path", _e(h["start_path"])), ("Client / model", f"{_e(h['client'])} / {_e(h['model'])}"),
              ("Observer image", f"<code>{_e(h['image_digest'])}</code>")]),
-        "<h2>Coverage statement</h2>",
-        f"<p><span class='chip'>profile: {_e(cov['profile'])}</span><span class='chip'>networks: {_e(', '.join(cov['networks_watched']))}</span></p>",
-        _table(["Breaker", "From", "To", "Why"],
-               [[_e(p["state"]), _e(p["from"]), _e(p["to"]), _e(p.get("reason"))] for p in cov["periods"]], "No periods."),
-        _table(["Unobserved from", "To", "Why"],
-               [[_e(g["from"]), _e(g["to"]), _e(g["reason"])] for g in cov["unobserved_periods"]],
-               "No unobserved period."),
-        _capture_html(cov),
-        ("<p class='warn'>Deny lists named by the policy but not installed: "
-         f"{_e(', '.join(cov['deny_lists_missing']))}</p>" if cov["deny_lists_missing"] else ""),
-        "<p>Not contained by this profile: " + "; ".join(_e(x) for x in cov["not_contained"]) + ".</p>",
-        f"<p class='muted'>Evidence level: {_e(cov.get('evidence_level', ''))}.</p>",
-        "<h2>Violations and trips</h2>",
-        _table(["Time", "Source", "Destination", "Rule", "Time to stop", "Bytes before stop", "Decision"],
-               [[_e(t.get("ts")), _e((t.get("source") or {}).get("container") or (t.get("source") or {}).get("address")),
-                 _dest(t.get("dest")), _e(t.get("rule")),
-                 _e(f"{t['time_to_stop_ms']:.0f} ms" if isinstance(t.get("time_to_stop_ms"), (int, float)) else "n/a"),
-                 _e(f"sent {t['bytes_before_stop']['sent']}, received {t['bytes_before_stop']['received']}"
-                    if t.get("bytes_before_stop") else "n/a"),
-                 _e(t.get("decision") or "undecided")] for t in trips], "No trips."),
-        _table(["Time", "Source", "Destination", "Rule", "Action"],
-               [[_e(v.get("ts")), _e((v.get("source") or {}).get("container") or (v.get("source") or {}).get("address")),
-                 _dest(v.get("dest")), _e(v.get("rule")), _e(v.get("action"))] for v in violations], "No violations."),
+        *_coverage_html(cov),
+        *_trips_html(trips, violations),
         "<h2>Interrupted tool calls</h2>",
         _table(["Call", "Tool", "Start", "End"],
                [[f"<code>{_e(c['call_id'])}</code>", _e(c.get("tool")), _e(c.get("start")), _e(c.get("end"))]
@@ -497,6 +554,7 @@ def render_html(r: dict) -> str:
         *_learned_html(r.get("learned_addresses")),
         *_observed_html(r.get("observed_traffic")),
         *_sources_html(r.get("sources_summary") or [], r.get("outside_scope") or []),
+        *_lane_html(r.get("exception_lane") or {}),
         "<h2>Flags</h2>",
         _table(["Id", "Time", "What"], [[f"<code>{_e(f['id'])}</code>", _e(f["ts"]), _e(f["summary"])] for f in r["flags"]],
                "Nothing needs judgement."),

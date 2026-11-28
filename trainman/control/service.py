@@ -20,6 +20,7 @@ from pathlib import Path
 
 from trainman.policy import Context, Flow, PolicyError, evaluate, load_policy, policy_hash
 from trainman.policy.compile import compile_plan
+from trainman.policy.feeds import list_info
 from trainman.policy.lists import chatter_endpoints, phase_pack_endpoints
 from trainman.policy.schema import DEPENDENCY_ROLES, SOURCE_ROLES, Policy
 from trainman.recorder.chain import Recorder, read_records
@@ -32,6 +33,7 @@ from trainman.trips.engine import Signal, SoftSignals, registrable_domain
 
 from .auth import Auth, AuthError
 from .netd_client import Netd, NetdError
+from .operations import OperationsMixin
 from .reviewing import ReviewMixin
 from .sensing import SensorMixin
 
@@ -136,7 +138,7 @@ class Run:
         return self.recorder.append(rec)
 
 
-class Service(SensorMixin, ReviewMixin):
+class Service(SensorMixin, ReviewMixin, OperationsMixin):
     def __init__(self, state_dir: Path, netd: Netd, *, image_digest: str = "unknown", clock=utcnow,
                  auth: Auth | None = None, sensor=None):
         self.sensor = sensor                        # a SensorLink, or None: no passive sensor installed
@@ -195,6 +197,12 @@ class Service(SensorMixin, ReviewMixin):
                         continue
         return tuple(nets), missing
 
+    def deny_list_info(self, policy: Policy) -> dict:
+        """Which version of each deny list the run uses: its hash, size and source."""
+        named = [("feeds", f) for f in policy.defaults.deny_feeds] + [("geo", c) for c in policy.defaults.deny_countries]
+        return {f"{kind}/{name}": list_info(self.state / kind / f"{name}.txt") for kind, name in named
+                if re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) and (self.state / kind / f"{name}.txt").exists()}
+
     def _context(self, run: Run, breaker_closed: bool = False) -> Context:
         p = run.policy
         deny, _ = self.deny_networks(p)
@@ -210,6 +218,7 @@ class Service(SensorMixin, ReviewMixin):
             "strict_sources": run.policy.observe.strict_sources if run.policy else True,
             "sources": sorted(live),
             "workers": sorted(ip for ip, s in live.items() if s["role"] in DEPENDENCY_ROLES),
+            "quarantined": sorted(m.get("quarantined", {})),
             "groups": [],
         }
         if run.policy:
@@ -217,6 +226,7 @@ class Service(SensorMixin, ReviewMixin):
             plan = compile_plan(run.policy, self.clock(), deny)
             spec["groups"] = plan.to_dict()["groups"]
             run.learning = plan.groups
+            m["deny_lists"] = self.deny_list_info(run.policy)
             m["plan_expires"] = iso(plan.expires) if plan.expires else None
             m["deny_missing"] = missing
         return spec
@@ -493,6 +503,7 @@ class Service(SensorMixin, ReviewMixin):
             run.record({"type": "gap", "reason": f"counters unavailable at the seal: {exc}"})
         if self.sensor is not None:
             # What the sensor saw up to the cut belongs in the sealed records; then it stops.
+            self.end_open_lanes(run)
             await self.ingest_sensor(run)
             self.flush_traffic(run, force=True)
             self._close_gap(run, "sensor")
@@ -575,6 +586,11 @@ class Service(SensorMixin, ReviewMixin):
             "trips": m["trips"], "open_trip": open_trip, "interrupted_calls": m["interrupted"],
             "gaps": m["gaps"], "blocked_packets": m["blocked"], "seal": m["seal"], "signoff": m.get("signoff"),
             "sources": len([s for s in m["sources"].values() if not s.get("until")]),
+            "quarantined": m.get("quarantined", {}),
+            "exceptions": {x: {"technique": e["technique"], "targets": e["targets"], "start": e["start"],
+                               "end": e["end"],
+                               "capturing": bool(self.sensor and e["end"] is None and self.sensor.capture(x)[0])}
+                           for x, e in m.get("exceptions", {}).items()},
             "observer": {"last_seen": iso(self.netd_seen) if self.netd_seen else None,
                          "healthy": self.watcher_healthy()},
             "sensor": self.sensor_status(run),
@@ -763,6 +779,8 @@ class Service(SensorMixin, ReviewMixin):
         elif action == "pause" and run.meta["breaker"] == "open":
             await self._breaker(run, closed=True, reason="hard violation")
             self._trip(run, rec, ev, rule=rule, tripped_by="control")
+        elif action == "flag":
+            await self._auto_pause(run, rec, ev)
 
     def _trip(self, run: Run, violation: dict, ev: dict, *, rule: str, tripped_by: str) -> None:
         if run.meta["breaker"] == "open":

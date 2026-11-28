@@ -42,7 +42,10 @@ CHECKS = ("4", "5", "6", "7", "8", "9", "fetch", "chatter")
 CLASS_CODE = {"scope": "s", "dependency": "d", "infrastructure": "i", "phase": "p", "fetch": "f", "chatter": "c"}
 CODE_CLASS = {v: k for k, v in CLASS_CODE.items()}
 COUNTERS = tuple(f"n_{c}" for c in ALLOW_CLASSES) + (
-    "n_viol", "n_cb_scope", "n_cb_other", "n_dns", "n_resolver", "vb_out", "vb_in", "blk")
+    "n_viol", "n_cb_scope", "n_cb_other", "n_dns", "n_resolver", "vb_out", "vb_in", "blk", "qblk")
+# Quarantine (FR-19): the bridge jumps to the run's quarantine chains, ahead of everything
+# else, at the breaker's priority. Traffic from or to a quarantined address is dropped.
+QUARANTINE_MAPS = {"quar_src": "qsrc", "quar_dst": "qdst"}
 
 
 class SpecError(ValueError):
@@ -84,6 +87,8 @@ class RunSpec:
     resolvers4: tuple[str, ...]
     resolvers6: tuple[str, ...]
     groups: tuple[GroupSpec, ...]
+    quarantined4: tuple[str, ...] = ()
+    quarantined6: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, d: dict, idx: int, resolvers: tuple[str, ...] = ()) -> "RunSpec":
@@ -103,6 +108,7 @@ class RunSpec:
         src4, src6 = _addrs(d.get("sources", []), "sources")
         wk4, wk6 = _addrs(d.get("workers", []), "workers")
         rs4, rs6 = _addrs(list(resolvers), "resolvers")
+        q4, q6 = _addrs(d.get("quarantined", []), "quarantined")
         groups, keys = [], set()
         for g in d.get("groups", []):
             gs = _group(g)
@@ -111,7 +117,7 @@ class RunSpec:
             keys.add(gs.key)
             groups.append(gs)
         return cls(run_id, idx, bridge, on_violation, bool(d.get("strict_sources", True)),
-                   src4, src6, wk4, wk6, rs4, rs6, tuple(groups))
+                   src4, src6, wk4, wk6, rs4, rs6, tuple(groups), q4, q6)
 
 
 def _addrs(raw: object, what: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
@@ -196,7 +202,7 @@ def render_base() -> str:
     """The table, its verdict maps and its base chains. Idempotent."""
     t = FAMILY_TABLE
     maps = ("run_out", "run_in", "run_host", "run_vc_out", "run_vc_in",
-            "brk_fwd_in", "brk_fwd_out", "brk_in", "brk_out")
+            "brk_fwd_in", "brk_fwd_out", "brk_in", "brk_out", *QUARANTINE_MAPS)
     lines = [f"add table {t}"]
     lines += [f"add map {t} {m} {{ type ifname : verdict; }}" for m in maps]
     chains = {
@@ -214,6 +220,10 @@ def render_base() -> str:
         f"add rule {t} breaker_fwd oifname vmap @brk_fwd_out",
         f"add rule {t} breaker_in iifname vmap @brk_in",
         f"add rule {t} breaker_out oifname vmap @brk_out",
+        f"add rule {t} breaker_fwd iifname vmap @quar_src",
+        f"add rule {t} breaker_fwd oifname vmap @quar_dst",
+        f"add rule {t} breaker_in iifname vmap @quar_src",
+        f"add rule {t} breaker_out oifname vmap @quar_dst",
         # Count every packet of a flow already judged a violation: the bytes that left.
         f"add rule {t} watch_fwd ct mark and {mark} == {mark} iifname vmap @run_vc_out",
         f"add rule {t} watch_fwd ct mark and {mark} == {mark} oifname vmap @run_vc_in",
@@ -269,7 +279,7 @@ def _group_sets(idx: int, g: GroupSpec, fam: int) -> list[str]:
 def run_objects(spec: RunSpec) -> tuple[list[str], list[str], list[str]]:
     """Names of the sets, chains and counters a run owns."""
     i = spec.idx
-    sets = [f"r{i}_src4", f"r{i}_src6", f"r{i}_wk4", f"r{i}_wk6"]
+    sets = [f"r{i}_src4", f"r{i}_src6", f"r{i}_wk4", f"r{i}_wk6", f"r{i}_q4", f"r{i}_q6"]
     for g in spec.groups:
         for fam in (4, 6):
             sets += _group_sets(i, g, fam)
@@ -277,7 +287,8 @@ def run_objects(spec: RunSpec) -> tuple[list[str], list[str], list[str]]:
             sets.append(set_name(i, g.key, "tcp"))
         if g.udp:
             sets.append(set_name(i, g.key, "udp"))
-    chains = [f"r{i}_out", f"r{i}_in", f"r{i}_host", f"r{i}_vc_out", f"r{i}_vc_in", f"b{i}"]
+    chains = [f"r{i}_out", f"r{i}_in", f"r{i}_host", f"r{i}_vc_out", f"r{i}_vc_in", f"b{i}",
+              *(f"r{i}_{c}" for c in QUARANTINE_MAPS.values())]
     counters = [counter_name(i, c) for c in COUNTERS]
     return sets, chains, counters
 
@@ -306,6 +317,8 @@ def render_run(spec: RunSpec, existing_sets: set[str] | frozenset[str] = frozens
     add_set(f"r{i}_src6", "ipv6_addr", False, spec.sources6)
     add_set(f"r{i}_wk4", "ipv4_addr", False, spec.workers4)
     add_set(f"r{i}_wk6", "ipv6_addr", False, spec.workers6)
+    add_set(f"r{i}_q4", "ipv4_addr", False, spec.quarantined4)
+    add_set(f"r{i}_q6", "ipv6_addr", False, spec.quarantined6)
     for g in spec.groups:
         add_set(set_name(i, g.key, "s4"), "ipv4_addr", True, g.v4)
         add_set(set_name(i, g.key, "s6"), "ipv6_addr", True, g.v6)
@@ -395,9 +408,14 @@ def render_run(spec: RunSpec, existing_sets: set[str] | frozenset[str] = frozens
     b = f"b{i}"
     rule(b, f"limit rate 20/second burst 40 packets {_log(NFLOG_BREAKER, f'tm:{i}:b')}")
     rule(b, f"counter name \"{counter_name(i, 'blk')}\" drop")
+    qblk = f"counter name \"{counter_name(i, 'qblk')}\" drop"
+    for direction, addr in (("qsrc", "saddr"), ("qdst", "daddr")):
+        rule(f"r{i}_{direction}", f"ip {addr} @r{i}_q4 {qblk}")
+        rule(f"r{i}_{direction}", f"ip6 {addr} @r{i}_q6 {qblk}")
 
     for m, c in (("run_out", f"r{i}_out"), ("run_in", f"r{i}_in"), ("run_host", f"r{i}_host"),
-                 ("run_vc_out", f"r{i}_vc_out"), ("run_vc_in", f"r{i}_vc_in")):
+                 ("run_vc_out", f"r{i}_vc_out"), ("run_vc_in", f"r{i}_vc_in"),
+                 *((m, f"r{i}_{c}") for m, c in QUARANTINE_MAPS.items())):
         out.append(f"add element {t} {m} {{ {br} : jump {c} }}")
     for stale in sorted(set(existing_sets) - set(sets)):
         if stale.startswith(run_prefix(i)):
@@ -449,7 +467,8 @@ def render_remove(spec_idx: int, bridge: str, sets: list[str], chains: list[str]
                   breaker_closed: bool) -> str:
     """Remove a run's objects. Used after the seal; the seal closes the breaker first."""
     t = FAMILY_TABLE
-    out = [f'delete element {t} {m} {{ "{bridge}" }}' for m in ("run_out", "run_in", "run_host", "run_vc_out", "run_vc_in")]
+    out = [f'delete element {t} {m} {{ "{bridge}" }}'
+           for m in ("run_out", "run_in", "run_host", "run_vc_out", "run_vc_in", *QUARANTINE_MAPS)]
     if breaker_closed:
         out.append(render_breaker(spec_idx, bridge, closed=False).strip())
     out += [f"flush chain {t} {c}" for c in chains]

@@ -50,35 +50,62 @@ class SensorSpecError(ValueError):
     pass
 
 
+MAX_TARGETS = 64
+AUTO = "auto"
+
+
+def _networks(raw, limit: int, what: str) -> tuple[IPNet, ...]:
+    if not isinstance(raw, list) or not 1 <= len(raw) <= limit:
+        raise SensorSpecError(f"a capture needs 1 to {limit} {what}")
+    try:
+        nets = tuple(ipaddress.ip_network(s, strict=False) for s in raw if isinstance(s, str))
+    except ValueError:
+        raise SensorSpecError(f"bad {what[:-1]}") from None
+    if len(nets) != len(raw):
+        raise SensorSpecError(f"bad {what[:-1]}")
+    return nets
+
+
 @dc.dataclass(frozen=True)
 class SensorSpec:
-    """What one capture watches. Every value is checked before it reaches a file."""
+    """What one capture watches. Every value is checked before it reaches a file.
+
+    ``kind`` is ``run`` (a run bridge: content that crosses the run network's edge) or
+    ``host`` (the exception lane: everything to and from the declared targets on a host
+    interface, ARP included, while one technique runs). For a host capture, ``bridge`` is
+    the interface, or ``auto`` for the one the host routes the first target through."""
 
     run_id: str
     bridge: str
     subnets: tuple[IPNet, ...]
+    kind: str = "run"
+    targets: tuple[IPNet, ...] = ()
 
     @classmethod
     def from_dict(cls, d: dict) -> "SensorSpec":
         if not isinstance(d, dict):
             raise SensorSpecError("a capture spec is an object")
-        run_id, bridge, subnets = d.get("run_id"), d.get("bridge"), d.get("subnets")
+        run_id, bridge, kind = d.get("run_id"), d.get("bridge"), d.get("kind", "run")
         if not isinstance(run_id, str) or not RUN_ID_RE.match(run_id):
             raise SensorSpecError("bad run id")
-        if not isinstance(bridge, str) or not IFNAME_RE.match(bridge):
-            raise SensorSpecError("bad bridge interface name")
-        if not isinstance(subnets, list) or not 1 <= len(subnets) <= MAX_SUBNETS:
-            raise SensorSpecError(f"a capture needs 1 to {MAX_SUBNETS} subnets")
-        try:
-            nets = tuple(ipaddress.ip_network(s, strict=False) for s in subnets if isinstance(s, str))
-        except ValueError:
-            raise SensorSpecError("bad subnet") from None
-        if len(nets) != len(subnets):
-            raise SensorSpecError("bad subnet")
-        return cls(run_id, bridge, nets)
+        if kind not in ("run", "host"):
+            raise SensorSpecError("kind must be run or host")
+        if not isinstance(bridge, str) or not IFNAME_RE.match(bridge) or (kind == "run" and bridge == AUTO):
+            raise SensorSpecError("bad interface name")         # 'auto' is for host captures only
+        if kind == "host":
+            return cls(run_id, bridge, (), "host", _networks(d.get("targets"), MAX_TARGETS, "targets"))
+        return cls(run_id, bridge, _networks(d.get("subnets"), MAX_SUBNETS, "subnets"))
 
     def to_dict(self) -> dict:
+        if self.kind == "host":
+            return {"run_id": self.run_id, "bridge": self.bridge, "kind": "host",
+                    "targets": [str(n) for n in self.targets]}
         return {"run_id": self.run_id, "bridge": self.bridge, "subnets": [str(n) for n in self.subnets]}
+
+    def with_interface(self, ifname: str) -> "SensorSpec":
+        if not IFNAME_RE.match(ifname):
+            raise SensorSpecError("bad interface name")
+        return dc.replace(self, bridge=ifname)
 
 
 def render_bpf(subnets: tuple[IPNet, ...]) -> str:
@@ -88,11 +115,21 @@ def render_bpf(subnets: tuple[IPNet, ...]) -> str:
     return f"not (({src}) and ({dst})) and ({_TCP4} or {_TCP6} or {_UDP4} or {_UDP6})"
 
 
+def render_host_bpf(targets: tuple[IPNet, ...]) -> str:
+    """The exception lane's filter: every packet to or from a declared target, and ARP.
+    Its techniques are probes (layer 2, decoys, fragments), so nothing is left out."""
+    return "arp or " + " or ".join(f"net {n}" for n in targets)
+
+
 def render_config(spec: SensorSpec, *, cluster_id: int, rule_dir: Path | None = None,
                   rule_files: tuple[str, ...] = ()) -> str:
-    """Suricata's YAML for one run. The output directory is given on the command line."""
+    """Suricata's YAML for one capture. The output directory is given on the command line."""
     if not 1 <= cluster_id <= 65535:
         raise SensorSpecError("cluster id out of range")
+    if spec.kind == "host" and spec.bridge == AUTO:
+        raise SensorSpecError("resolve the interface before rendering")
+    nets = spec.targets if spec.kind == "host" else spec.subnets
+    bpf = render_host_bpf(spec.targets) if spec.kind == "host" else render_bpf(spec.subnets)
     timeouts = {"new": 10, "established": 120, "closed": 0,
                 "emergency-new": 5, "emergency-established": 30, "emergency-closed": 0}
     protocols = {p: {"enabled": "yes"} for p in APP_LAYER}
@@ -102,7 +139,7 @@ def render_config(spec: SensorSpec, *, cluster_id: int, rule_dir: Path | None = 
                  {"stats": {"totals": "yes", "threads": "no", "deltas": "no"}}]
     if rule_files:
         eve_types.insert(0, {"alert": {"tagged-packets": "no"}})
-    home = "[" + ",".join(str(n) for n in spec.subnets) + "]"
+    home = "[" + ",".join(str(n) for n in nets) + "]"
     doc = {
         "vars": {"address-groups": {"HOME_NET": home, "EXTERNAL_NET": "!$HOME_NET"},
                  "port-groups": {"HTTP_PORTS": "80"}},
@@ -115,7 +152,7 @@ def render_config(spec: SensorSpec, *, cluster_id: int, rule_dir: Path | None = 
         "logging": {"default-log-level": "notice", "outputs": [{"console": {"enabled": "yes"}}]},
         "af-packet": [{"interface": spec.bridge, "cluster-id": cluster_id, "cluster-type": "cluster_flow",
                        "defrag": "yes", "use-mmap": "yes", "tpacket-v3": "yes", "threads": 1,
-                       "checksum-checks": "no", "bpf-filter": render_bpf(spec.subnets)}],
+                       "checksum-checks": "no", "bpf-filter": bpf}],
         "stream": {"memcap": "32mb", "checksum-validation": "no", "midstream": "true", "prealloc-sessions": 512,
                    "reassembly": {"memcap": "64mb", "depth": "256kb"}},
         "flow": {"memcap": "32mb", "hash-size": 16384, "prealloc": 2000, "emergency-recovery": 30},

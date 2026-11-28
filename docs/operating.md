@@ -55,6 +55,45 @@ Trainman at all ('no containment') is agent-smith's to show.
 **Roles.** `role` is one of `worker`, `browser`, `scanner`, `kali`, `metasploit`,
 `mobsf`, `zap` or `other`. Only `worker` and `browser` may reach approved dependencies.
 
+## Controls during a run
+
+| Control | Who | Call |
+|---|---|---|
+| **Quarantine one source** (FR-19). Its traffic is dropped in both directions, ahead of everything else; the rest of the run keeps working | agent-smith or the operator | `POST /v1/runs/{run_id}/quarantine` `{ip, reason, by}` |
+| **Release it** | The operator, with the passphrase | `POST /v1/runs/{run_id}/release` (passphrase) `{ip, approver}` |
+| **Register the run's OOB domain** (FR-40). At `oob_start`, the interaction client's minted base domain. Accepted without a new approval when it is under the approved provider; flagged when that provider is a third party | agent-smith | `POST /v1/runs/{run_id}/oob` `{domain, call_id}` |
+| **Exception lane, start** (FR-16). Before a host-network technique runs. Refused unless the approved policy enables the lane and the technique, every target lies inside the scope's ranges and outside the exclusions, and the sensor is installed. Wait for `status.exceptions[xid].capturing` before running the technique | agent-smith | `POST /v1/runs/{run_id}/exception` `{technique, targets, call_id, interface}` returns `{xid}` |
+| **Exception lane, end** | agent-smith | `POST /v1/runs/{run_id}/exception/{xid}/end` |
+
+The exception lane runs on the host network, outside the breaker: its traffic is recorded,
+not contained, and every lane run is flagged. `interface` defaults to `auto`, the interface
+the host routes the first target through. Enabling the lane is part of the approved policy
+(`exception_lane.enabled` and `techniques`), so it needs the passphrase like any approval.
+
+**Auto-pause** (FR-25): in monitor mode (`observe.on_violation: flag`), `defaults.auto_pause:
+N` holds the run at the Nth violation. In pause mode the first violation trips anyway.
+
+## Deny-list feeds
+
+Deny lists are files in Trainman's volume (`feeds/<name>.txt`, `geo/<CC>.txt`, one network
+per line). Trainman needs no internet to run; refreshing them is the operator's command:
+
+```sh
+docker compose exec control sh -c 'cat > /var/lib/trainman/feeds/sources.yaml' <<'EOF'
+feeds:
+  spamhaus-drop: https://www.spamhaus.org/drop/drop_v4.json
+geo:
+  CN: https://www.ipdeny.com/ipblocks/data/aggregated/cn-aggregated.zone
+EOF
+docker compose exec control trainman feeds sync
+docker compose exec control trainman feeds list
+```
+
+The URLs are examples; check each provider's terms and current address. Sources are fetched
+over HTTPS only, capped at 20 MB, and parsed strictly (plain lists, Spamhaus text and JSON
+lines). A download that yields no network keeps the old list. Each run records the hash and
+size of every list it used, and the report shows them.
+
 ## The passive sensor
 
 `compose.yaml` runs it as the `sensor` service. Attach tells it to watch the run's bridge,
@@ -117,4 +156,5 @@ a record gives `mismatch`, with the reason.
 The policy names deny lists (`defaults.deny_feeds`, `defaults.deny_countries`). Put each
 one as a file of CIDRs in Trainman's volume, at `feeds/<name>.txt` or `geo/<CC>.txt`.
 A list that is named but missing is reported on the approval screen and in the report's
-coverage statement. It is never silently treated as empty. Feed sync is not built yet.
+coverage statement. It is never silently treated as empty. To fill and refresh the files,
+see 'Deny-list feeds' above.

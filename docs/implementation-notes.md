@@ -11,7 +11,8 @@ design document itself; fold in what you agree with.
 | O0 proof | **Run on Docker Desktop 29.5.3, Linux arm64 VM (kernel 6.12): 15 of 16 checks pass.** The one fail is a real finding, below. Linux amd64 and arm64 with native Docker are still to run. Results: `tests/spike/RESULTS.md` |
 | O1 watch and stop | Built and unit-tested: watcher (nftables renderer and privileged daemon), NFLOG reader, DNS forwarder, recorder, control daemon, breaker, passphrase approval, pending runs, first-hit trips with the operator's three decisions, sealed and signed report |
 | O2 cover `http()` | agent-smith's side (HTTP worker, loopback guard, `burp_proxy` removal). Not in this repository |
-| O3 evidence | Built on Trainman's side: the passive sensor (one Suricata per run bridge, capture capability only) with the server-name check (FR-12), capture loss, the blind-sensor hold (FR-47), flow summaries, upload and unexplained-flow signals and reconciliation; soft signals and thresholds, chatter list, interrupted-call marking, learned addresses with shared-address flags, the full report, sign-off, offline `trainman verify`. **O3 spike on Docker Desktop: 13 of 13 checks pass** (`tests/spike/RESULTS-O3.md`). The review page (FR-21): coverage first, drill-down per flagged item, draft decisions, sign-off, bundle export (FR-23); driven end to end in headless Chrome. The Traffic tab itself is agent-smith's |
+| O3 evidence | Built on Trainman's side: the passive sensor (one Suricata per run bridge, capture capability only) with the server-name check (FR-12), capture loss, the blind-sensor hold (FR-47), flow summaries, upload and unexplained-flow signals and reconciliation; soft signals and thresholds, chatter list, interrupted-call marking, learned addresses with shared-address flags, the full report, sign-off, offline `trainman verify`. **O3 spike on Docker Desktop: 16 of 16 checks pass** (`tests/spike/RESULTS-O3.md`). The review page (FR-21): coverage first, drill-down per flagged item, draft decisions, sign-off, bundle export (FR-23); driven end to end in headless Chrome. The Traffic tab itself is agent-smith's |
+| Operator controls | Built: quarantine of one source (FR-19, proven on the real kernel), OOB registration (FR-40), auto-pause in monitor mode (FR-25), the exception lane with a host capture (FR-16, proven on the real engine), deny-list feed sync (FR-27), and the flags the design lists for interrupted calls not run again, long DNS names, policy changes and monitor mode. Rate caps (FR-24) are Enforce-only |
 | O4 default in agent-smith | agent-smith's side; the contract is in [operating.md](operating.md) |
 | Track B (Enforce) | Not built. `profile: enforce` is refused with HTTP 422 |
 
@@ -19,12 +20,14 @@ Acceptance tests covered by unit tests, without Docker: **12** (only the approve
 is ever loaded), **13** (an altered record breaks the chain), **16/23** (only the
 passphrase approves or reopens), **18** (one changed byte is a mismatch) and **27**
 (a trip in one run leaves the other running). On Docker Desktop, the O3 spike covers
-**20** (an unexplained flow is flagged) and **24** (a blind sensor holds the run). Tests
-**22, 25 and 26** still need the full Docker lab with agent-smith.
+**20** (an unexplained flow is flagged), **24** (a blind sensor holds the run) and the
+Trainman side of **11** (the exception lane is refused when off and recorded when on).
+Tests **22, 25 and 26** still need the full Docker lab with agent-smith.
 
 ## What the O3 spike showed on Docker Desktop
 
-Suricata 7.0.10 from Debian trixie, in the image. Final run: 13 of 13 checks pass.
+Suricata 7.0.10 from Debian trixie, in the image. Final run: 16 of 16 checks pass, including
+quarantine and the exception lane.
 
 | Check | Result |
 |---|---|
@@ -35,6 +38,8 @@ Suricata 7.0.10 from Debian trixie, in the image. Final run: 13 of 13 checks pas
 | Load | A million masscan probes add one packet to the sensor (the kernel counts them). A 400 MB transfer at 16 Gbit/s: 0 of 12,182 packets lost. The sensor uses 30 MB of memory |
 | Test 24, blind sensor | Killing the capture holds the run within 1.8 s; stopping the sensor container holds it within 2.7 to 3.5 s. Each unobserved period is in the report. The restarted capture counts as ready only once it reports its own counters (6 s) |
 | Test 20, reconciliation | A flow from Kali after its tool call ended is unexplained and flagged; one inside a running call is not |
+| Quarantine (FR-19) | A quarantined container gets nothing back while another container of the same run fetches normally and the breaker stays open; after release it works again |
+| Exception lane (FR-16) | An unapproved technique is refused. An approved decoy scan from a host-network container is captured on `tml-o3`, the bridge the host routes the lab through, not the default route |
 | Report | States `sensor: on`, the capture loss, two restarts and both unobserved periods; the bundle verifies offline |
 
 **What the spike changed in the design of the sensor.** Each of these was found by a
@@ -141,7 +146,7 @@ decision 'Resolver': the packaged dnsmasq (2.91) writes answers into nftables se
 9. **Bytes before stop** are the first packet's length (from its IP header) plus the
    kernel's byte counters of flows marked as violations, until the breaker closed.
 10. **Deny lists** are local files. A list that is named but missing is reported, never
-    treated as empty. Feed sync is not built.
+    treated as empty. `trainman feeds sync` refreshes them (refinement 22).
 11. **The sensor keeps `NET_RAW` for its lifetime.** The design has it drop to an
     unprivileged user once its capture is open. It never holds more than `NET_RAW`, as
     its own user, but it does not drop that one (Suricata's own drop would keep network
@@ -167,6 +172,28 @@ decision 'Resolver': the packaged dnsmasq (2.91) writes answers into nftables se
 17. **Flows with content are summarised**, per source and destination, every 30 seconds.
     Unexplained flows are also recorded one by one, up to 1,000 per run; the summaries
     count the rest. Suricata's output files are deleted once read.
+18. **One DNS query is a flag of its own only when its name looks like data**: a label of
+    40 characters or more, or 100 in all. Every out-of-policy name is still recorded,
+    counted against `dns_out_of_policy_names` and listed in the report. One flag per
+    query would bury a reviewer after one wordlist scan.
+19. **Quarantine** (FR-19) works like the breaker, for one address: two verdict maps at the
+    breaker's priority send the bridge into per-run chains that drop traffic from or to
+    the run's quarantine set. agent-smith or the operator can quarantine with the service
+    token, as it can pause; releasing needs the passphrase, as reopening does.
+20. **OOB registration** (FR-40) records the minted domain and flags a third-party provider.
+    It changes nothing in the kernel: the forwarder already learns names under the
+    provider's approved suffixes, and a domain under another root is refused.
+21. **The exception lane** (FR-16). Trainman checks each lane run itself, not only
+    agent-smith: the lane and the technique must be in the approved policy, every target
+    inside the scope's address ranges and outside the exclusions, and the sensor
+    installed. The host capture sees everything to and from the targets, ARP included, on
+    the interface the host routes them through; the report tallies it per target. Names
+    as lane targets are not accepted; agent-smith resolves them first.
+22. **Feed sync** (FR-27) is an operator command over HTTPS, from a sources file in the
+    volume, never part of a run. Each run records the hash and size of every deny list it
+    used.
+23. **Rate caps** (FR-24) are not built. A cap sits in the traffic path, which the Observe
+    profile rules out (FR-42); they belong to Enforce.
 
 ## Residual risks found while building
 

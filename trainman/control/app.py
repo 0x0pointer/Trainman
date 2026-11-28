@@ -102,6 +102,30 @@ class ReviewLinkBody(BaseModel):
     ttl: int = DEFAULT_TTL
 
 
+class Quarantine(BaseModel):
+    ip: str
+    reason: str = "operator quarantine"
+    by: str = "operator"
+
+
+class Release(BaseModel):
+    ip: str
+    passphrase: str = Field(repr=False)
+    approver: str
+
+
+class OobDomain(BaseModel):
+    domain: str
+    call_id: str | None = None
+
+
+class ExceptionRun(BaseModel):
+    technique: str
+    targets: list[str]
+    call_id: str | None = None
+    interface: str = "auto"
+
+
 class Draft(BaseModel):
     reviewer: str = ""
     decisions: list[dict] = []
@@ -148,6 +172,15 @@ def create_app(service: Service, *, run_background: bool = True, netd_events=Non
     @app.get("/v1/runs", dependencies=[Depends(token)])
     async def list_runs():
         return [service.status(r) for r in service.runs]
+
+    _run_routes(app, service, token)
+    _operator_routes(app, service, token)
+    _review_routes(app, service, token)
+    return app
+
+
+def _run_routes(app: FastAPI, service: Service, token) -> None:
+    """A run's life: attach, policy, approval, sources, statements, pause, resume, seal."""
 
     @app.post("/v1/runs/{run_id}/attach", dependencies=[Depends(token)])
     async def attach(run_id: str, body: Attach):
@@ -208,8 +241,29 @@ def create_app(service: Service, *, run_background: bool = True, netd_events=Non
     async def signoff(run_id: str, body: Signoff):
         return service.signoff(run_id, body.passphrase, body.reviewer, body.verdict, body.comment, body.decisions)
 
-    _review_routes(app, service, token)
-    return app
+
+def _operator_routes(app: FastAPI, service: Service, token) -> None:
+    """Operator controls during a run: quarantine, OOB registration, the exception lane."""
+
+    @app.post("/v1/runs/{run_id}/quarantine", dependencies=[Depends(token)])
+    async def quarantine(run_id: str, body: Quarantine):
+        return await service.quarantine(run_id, body.ip, body.reason, body.by)
+
+    @app.post("/v1/runs/{run_id}/release", dependencies=[Depends(token)])
+    async def release(run_id: str, body: Release):
+        return await service.release(run_id, body.ip, body.passphrase, body.approver)
+
+    @app.post("/v1/runs/{run_id}/oob", dependencies=[Depends(token)])
+    async def oob(run_id: str, body: OobDomain):
+        return service.register_oob(run_id, body.domain, body.call_id)
+
+    @app.post("/v1/runs/{run_id}/exception", dependencies=[Depends(token)])
+    async def exception_start(run_id: str, body: ExceptionRun):
+        return service.exception_start(run_id, body.technique, body.targets, body.call_id, body.interface)
+
+    @app.post("/v1/runs/{run_id}/exception/{xid}/end", dependencies=[Depends(token)])
+    async def exception_end(run_id: str, xid: str):
+        return service.exception_end(run_id, xid)
 
 
 def _review_routes(app: FastAPI, service: Service, token) -> None:
@@ -281,6 +335,7 @@ async def _ticker(service: Service) -> None:
             for run in list(service.runs.values()):
                 # The sensor's counters are read before the tick judges whether it is blind.
                 await service.ingest_sensor(run)
+                service.ingest_lanes(run)
                 await service.ingest_dns(run)
             await service.tick()
             await service.apply_soft_pauses()

@@ -236,11 +236,13 @@ class SensorMixin:
         rec = run.record({"type": "violation", "ts": _iso(ev.ts), "source": source,
                           "dest": self._sensor_dest(run, remote, ev), "verdict": "violation", "rule": rule,
                           "check": "server_name", "action": action, "detected_by": "sensor"})
+        stop = {"time_to_stop_ms": None, "ts_source": "sensor", "bytes_unknown": True}
         if action == "pause" and run.meta["breaker"] == "open":
             await self._breaker(run, closed=True, reason="server name outside the policy")
-            stop_ms = max(0.0, (self.clock() - ev.ts).total_seconds() * 1000)
-            self._trip(run, rec, {"time_to_stop_ms": stop_ms, "ts_source": "sensor", "bytes_unknown": True},
-                       rule=rule, tripped_by="control")
+            stop["time_to_stop_ms"] = max(0.0, (self.clock() - ev.ts).total_seconds() * 1000)
+            self._trip(run, rec, stop, rule=rule, tripped_by="control")
+        elif action == "flag":
+            await self._auto_pause(run, rec, stop)
 
     # -- flows ---------------------------------------------------------------------------
     def _on_flow(self, run, ev: EveEvent) -> None:

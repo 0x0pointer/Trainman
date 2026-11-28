@@ -37,6 +37,15 @@ class SensorLink:
         tmp.write_text(json.dumps(spec.to_dict()))
         os.replace(tmp, want / f"{run_id}.json")
 
+    def watch_host(self, capture_id: str, interface: str, targets: list[str]) -> None:
+        """An exception-lane capture: a host interface, filtered to the declared targets."""
+        spec = SensorSpec.from_dict({"run_id": capture_id, "bridge": interface, "kind": "host", "targets": targets})
+        want = self.root / "want"
+        want.mkdir(parents=True, exist_ok=True)
+        tmp = want / f".{capture_id}.tmp"
+        tmp.write_text(json.dumps(spec.to_dict()))
+        os.replace(tmp, want / f"{capture_id}.json")
+
     def unwatch(self, run_id: str) -> None:
         with contextlib.suppress(FileNotFoundError):
             (self.root / "want" / f"{run_id}.json").unlink()

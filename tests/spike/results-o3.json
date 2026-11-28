@@ -10,8 +10,8 @@
     {
       "test": "S-2 the breaker opens only once the sensor captures",
       "ok": true,
-      "detail": "sensor capturing 6.1 s after attach; breaker open",
-      "sensor_ready_s": 6.1
+      "detail": "sensor capturing 6.2 s after attach; breaker open",
+      "sensor_ready_s": 6.2
     },
     {
       "test": "S-1 the sensor holds the capture capability only, as its own user, without Trainman's state",
@@ -26,8 +26,8 @@
     {
       "test": "S-3 FR-12: another server name on the learned address trips the breaker",
       "ok": true,
-      "detail": "curl code=200 to 104.20.23.154; status held; rule FR-12: server name www.cloudflare.com is not in the policy on a learned address (check 10: on no list); time to stop 888.595 ms (from the handshake)",
-      "time_to_stop_ms": 888.595
+      "detail": "curl code=200 to 104.20.23.154; status held; rule FR-12: server name www.cloudflare.com is not in the policy on a learned address (check 10: on no list); time to stop 556.5799999999999 ms (from the handshake)",
+      "time_to_stop_ms": 556.5799999999999
     },
     {
       "test": "S-6 reconciliation runs during the run (results after the seal)",
@@ -37,28 +37,28 @@
     {
       "test": "S-4 a masscan sweep (1M probes) barely touches the sensor",
       "ok": true,
-      "detail": "done in 23 s; sensor packets 288 -> 289, drops 0",
+      "detail": "done in 23 s; sensor packets 266 -> 267, drops 0",
       "scan_packets": 1
     },
     {
       "test": "S-4 capture loss under a bulk transfer is measured, and judged",
       "ok": true,
-      "detail": "400 MB at 16.37 Gbit/s in 10 s; 12182 packets, 0 dropped (0.000%); run active; sensor memory 29.46MiB / 7.75GiB",
+      "detail": "400 MB at 15.52 Gbit/s in 11 s; 12099 packets, 0 dropped (0.000%); run active; sensor memory 57.68MiB / 7.75GiB",
       "loss_percent": 0.0,
-      "packets": 12182
+      "packets": 12099
     },
     {
       "test": "S-5 test 24: a killed capture holds the run, with the unobserved period recorded",
       "ok": [
         {
           "kind": "sensor",
-          "from": "2026-11-28T15:50:33.908Z",
-          "to": "2026-11-28T15:50:40.354Z",
+          "from": "2026-11-28T16:19:29.910Z",
+          "to": "2026-11-28T16:19:32.663Z",
           "reason": "the passive sensor is blind: capture exited: no error given"
         }
       ],
-      "detail": "held after 1.8 s; rule FR-47: the passive sensor is blind (capture exited: no error given); gap {'kind': 'sensor', 'from': '2026-11-28T15:50:33.908Z', 'to': '2026-11-28T15:50:40.354Z', 'reason': 'the passive sensor is blind: capture exited: no error given'}",
-      "held_after_s": 1.8
+      "detail": "held after 2.0 s; rule FR-47: the passive sensor is blind (capture exited: no error given); gap {'kind': 'sensor', 'from': '2026-11-28T16:19:29.910Z', 'to': '2026-11-28T16:19:32.663Z', 'reason': 'the passive sensor is blind: capture exited: no error given'}",
+      "held_after_s": 2.0
     },
     {
       "test": "S-5 the capture restarts and the run reopens only after the operator resumes",
@@ -68,22 +68,37 @@
     {
       "test": "S-5 test 24: a stopped sensor container holds the run",
       "ok": true,
-      "detail": "held 2.7 s after the stop; why: the sensor's heartbeat stopped"
+      "detail": "held 3.8 s after the stop; why: the sensor's heartbeat stopped"
+    },
+    {
+      "test": "S-8 FR-19: a quarantined source is cut off while the rest of the run works",
+      "ok": true,
+      "detail": "quarantined source got 000; another source got 200; breaker open"
+    },
+    {
+      "test": "S-8 a released source works again",
+      "ok": true,
+      "detail": "after release: 200"
+    },
+    {
+      "test": "S-9 FR-16: an unapproved technique is refused; an approved one is captured on the host interface",
+      "ok": true,
+      "detail": "refused unapproved: True; capturing: True on tml-o3; seen at 172.31.76.20: {'flows': 2, 'bytes': 1266, 'ports': [8000]}"
     },
     {
       "test": "S-6 test 20: the flow after the call ended is unexplained and flagged; the one inside a call is not",
       "ok": true,
-      "detail": "unexplained from kali 1, from the running call 0; sensor flows 5"
+      "detail": "unexplained from kali 1, from the running call 0; sensor flows 7"
     },
     {
       "test": "S-7 the sealed report states the sensor, its capture loss and its unobserved periods",
       "ok": true,
-      "detail": "capture {'drops': 0, 'packets': 12471, 'percent': 0.0, 'restarts': 2}; 2 sensor gaps; observed 5 flows to 3 destinations, 1 MB in"
+      "detail": "capture {'drops': 0, 'packets': 12378, 'percent': 0.0, 'restarts': 2}; 2 sensor gaps; observed 7 flows to 3 destinations, 1 MB in"
     },
     {
       "test": "S-7 the bundle verifies offline",
       "ok": true,
-      "detail": "verified (manifest sha256 d3a1ca238e496949ff34afa3fd1c2528530fa97a6cc49581a43b2aaa9da6eb0e, sign-off: none)"
+      "detail": "verified (manifest sha256 856efe6f04874864a83aeaf31929f51b2819a83ccd743a858eadc56328737067, sign-off: none)"
     }
   ]
 }

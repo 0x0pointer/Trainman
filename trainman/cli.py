@@ -78,6 +78,26 @@ def cmd_review_link(args) -> int:
     return 0
 
 
+def cmd_feeds(args) -> int:
+    from trainman.policy.feeds import FeedError, list_info, sync
+    state = _state(args)
+    if args.action == "list":
+        for kind in ("feeds", "geo"):
+            for path in sorted((state / kind).glob("*.txt")):
+                info = list_info(path)
+                print(f"{kind}/{path.stem}: {info['entries']} entries, fetched {info['fetched']}, "
+                      f"sha256 {(info['sha256'] or '')[:16]}…")
+        return 0
+    try:
+        results = sync(state)
+    except FeedError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    for r in results:
+        print(f"{r['list']}: " + (f"{r['entries']} entries, sha256 {r['sha256'][:16]}…" if r["ok"] else r["error"]))
+    return 0 if all(r["ok"] for r in results) else 1
+
+
 def cmd_policy_check(args) -> int:
     from trainman.policy import PolicyError, load_policy, policy_hash
     from trainman.policy.compile import compile_plan
@@ -116,6 +136,8 @@ def main(argv: list[str] | None = None) -> int:
     rl = sub.add_parser("review-link", help="print a review link for a sealed run")
     rl.add_argument("run_id")
     rl.add_argument("--ttl", type=int, default=8 * 3600, help="seconds the link stays valid (default 8 hours)")
+    fd = sub.add_parser("feeds", help="deny-list feeds: sync them from feeds/sources.yaml, or list them")
+    fd.add_argument("action", choices=["sync", "list"])
     pc = sub.add_parser("policy", help="check a policy file")
     pc.add_argument("action", choices=["check"])
     pc.add_argument("file")
@@ -136,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         serve()
         return 0
     return {"passphrase": cmd_passphrase, "token": cmd_token, "pubkey": cmd_pubkey, "verify": cmd_verify,
-            "policy": cmd_policy_check, "review-link": cmd_review_link}[args.cmd](args)
+            "policy": cmd_policy_check, "review-link": cmd_review_link, "feeds": cmd_feeds}[args.cmd](args)
 
 
 if __name__ == "__main__":
